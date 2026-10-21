@@ -1,7 +1,7 @@
 package io.joern.c2cpg.passes
 
 import io.joern.c2cpg.astcreation.Defines
-import io.shiftleft.codepropertygraph.generated.nodes.{Method, NamespaceBlock, TypeDecl}
+import io.shiftleft.codepropertygraph.generated.nodes.{Method, NamespaceBlock, NewType, TypeDecl}
 import io.shiftleft.codepropertygraph.generated.{Cpg, PropertyNames}
 import io.shiftleft.passes.CpgPass
 import io.shiftleft.semanticcpg.language.*
@@ -26,7 +26,8 @@ import org.slf4j.LoggerFactory
   *
   * Instead , this pass runs after all methods, type decls, and namespaces have been added to the CPG, identifies
   * duplicates, and appends unique suffixes to ensure each one can be uniquely identified. Calls to static methods
-  * affected by this are also updated to reflect the new method fullName.
+  * affected by this are also updated to reflect the new method fullName, and so are type decl aliases that name a
+  * renamed type decl of their own file.
   */
 class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
 
@@ -114,29 +115,58 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
     }
   }
 
+  /** Renames duplicate type decl fullNames, and keeps each alias on the type decl of its own file that it names.
+    *
+    * With `typedef struct _reg {...} reg;` in two files, the second file's struct and typedef become `_reg<duplicate>0`
+    * and `reg<duplicate>0`, while their aliases would still name `_reg` and `reg`, which are the first file's type
+    * decls. An alias is therefore resolved to the other type decl with that fullName in the same file (with
+    * `typedef struct S {...} S;` the alias of the typedef `S` is the struct, not the typedef itself) and, if that type
+    * decl is renamed, follows its new fullName. Each new fullName an alias names gets a TYPE node, so that the alias
+    * can be linked.
+    */
   private def handleTypeDecls(dstGraph: DiffGraphBuilder): Unit = {
-    handleDuplicateFullNames(
-      cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName),
-      PropertyNames.FullName,
-      dstGraph
-    )
+    val typeDecls         = cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName).l
+    val renamed           = handleDuplicateFullNames(typeDecls.iterator, PropertyNames.FullName, dstGraph)
+    val byFileAndFullName = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.fullName))
+    val renamedAliases    = typeDecls.flatMap { typeDecl =>
+      typeDecl.aliasTypeFullName.flatMap { alias =>
+        byFileAndFullName.getOrElse((typeDecl.filename, alias), Nil).filterNot(_ == typeDecl) match {
+          case List(aliased) => renamed.get(aliased).map(newAlias => (typeDecl, newAlias, aliased.name))
+          case _             => None
+        }
+      }
+    }
+    renamedAliases.foreach { case (typeDecl, newAlias, _) =>
+      dstGraph.setNodeProperty(typeDecl, PropertyNames.AliasTypeFullName, newAlias)
+    }
+    val existingTypes = cpg.typ.fullName.toSet
+    renamedAliases
+      .map { case (_, newAlias, name) => (newAlias, name) }
+      .distinct
+      .filterNot { case (newAlias, _) => existingTypes.contains(newAlias) }
+      .sortBy { case (newAlias, _) => newAlias }
+      .foreach { case (newAlias, name) =>
+        dstGraph.addNode(NewType().name(name).fullName(newAlias).typeDeclFullName(newAlias))
+      }
   }
 
+  /** Renames duplicate fullNames and returns the new fullName of each renamed node. */
   private def handleDuplicateFullNames[T <: AffectedNodeType](
     nodes: Iterator[T],
     fullNameProperty: String,
     dstGraph: DiffGraphBuilder
-  ): Unit = {
+  ): Map[T, String] = {
     val fullNameMap = generateStableFullNameMapping(nodes)
-    fullNameMap.foreach { case (fullName, nodesList) =>
+    fullNameMap.flatMap { case (fullName, nodesList) =>
       logDuplicates(nodesList, fullName)
       val sortedNodes = sortNodesByLocation(nodesList)
-      sortedNodes.tail.zipWithIndex.foreach { case (node, index) =>
+      sortedNodes.tail.zipWithIndex.map { case (node, index) =>
         val suffix      = s"${Defines.DuplicateSuffix}$index"
         val newFullName = s"${node.fullName}$suffix"
         dstGraph.setNodeProperty(node, fullNameProperty, newFullName)
+        node -> newFullName
       }
-    }
+    }.toMap
   }
 
 }

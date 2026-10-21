@@ -160,6 +160,63 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
       val List(resolved) = cpg.call.nameExact("handle").staticCallOut.l
       resolved.lineNumber shouldBe Some(6)
     }
+
+    "keep the alias of a typedef that shares its struct's name on its own file's struct" in {
+      val cpg = code("typedef struct S { int a; int b; } S;", "a.c")
+        .moreCode("typedef struct S { int x; } S;", "b.c")
+      cpg.typeDecl
+        .nameExact("S")
+        .map(typeDecl =>
+          (
+            typeDecl.filename,
+            typeDecl.fullName,
+            typeDecl.aliasTypeFullName,
+            typeDecl.member.name.l.sorted.mkString(",")
+          )
+        )
+        .sorted
+        .l shouldBe List(
+        ("a.c", "S", None, "a,b"),
+        ("a.c", "S<duplicate>0", Some("S"), "a,b"),
+        ("b.c", "S<duplicate>1", None, "x"),
+        ("b.c", "S<duplicate>2", Some("S<duplicate>1"), "x")
+      )
+    }
+
+    "keep a struct and its typedef aliased to each other when both names are made unique" in {
+      val cpg = code("typedef struct _reg { int index; int high; int low; } reg;", "a.c")
+        .moreCode("typedef struct _reg { int index; int rd; int wr; } reg;", "b.c")
+      cpg.typeDecl
+        .nameExact("_reg", "reg")
+        .map(typeDecl => (typeDecl.filename, typeDecl.name, typeDecl.fullName, typeDecl.aliasTypeFullName))
+        .sorted
+        .l shouldBe List(
+        ("a.c", "_reg", "_reg", Some("reg")),
+        ("a.c", "reg", "reg", Some("_reg")),
+        ("b.c", "_reg", "_reg<duplicate>0", Some("reg<duplicate>0")),
+        ("b.c", "reg", "reg<duplicate>0", Some("_reg<duplicate>0"))
+      )
+      cpg.typeDecl
+        .nameExact("reg")
+        .map(typeDecl => (typeDecl.filename, typeDecl.aliasedType.referencedTypeDecl.filename.l.mkString(",")))
+        .sorted
+        .l shouldBe List(("a.c", "a.c"), ("b.c", "b.c"))
+      cpg.typeDecl
+        .nameExact("_reg")
+        .map(typeDecl => (typeDecl.filename, typeDecl.member.name.l.sorted.mkString(",")))
+        .sorted
+        .l shouldBe List(("a.c", "high,index,low"), ("b.c", "index,rd,wr"))
+    }
+
+    "keep a struct on its own members when its typedef's name is made unique" in {
+      val cpg = code("typedef int reg;", "a.c")
+        .moreCode("typedef struct _reg { int index; int rd; int wr; } reg;", "b.c")
+      inside(cpg.typeDecl.nameExact("_reg").l) { case List(structDecl) =>
+        structDecl.fullName shouldBe "_reg"
+        structDecl.aliasTypeFullName shouldBe Some("reg<duplicate>0")
+        structDecl.member.name.l.sorted shouldBe List("index", "rd", "wr")
+      }
+    }
   }
 
 }
