@@ -217,6 +217,130 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
         structDecl.member.name.l.sorted shouldBe List("index", "rd", "wr")
       }
     }
+
+    "keep a typedef's alias on the union that its file only declares" in {
+      val cpg = code("#include \"chip1/ulp.h\"\nint f(insn_t r) { return r.macro; }\n", "main.c")
+        .moreCode("union insn;\ntypedef union insn insn_t;\n", "common.h")
+        .moreCode("#include \"../common.h\"\nunion insn { int macro; int a; };\n", "chip1/ulp.h")
+        .moreCode("#include \"../common.h\"\nunion insn { int macro; int b; };\n", "chip2/ulp.h")
+      cpg.typeDecl
+        .nameExact("insn")
+        .map(typeDecl =>
+          (
+            typeDecl.filename.replace(java.io.File.separatorChar, '/'),
+            typeDecl.fullName,
+            typeDecl.member.name.l.sorted.mkString(",")
+          )
+        )
+        .sorted
+        .l shouldBe List(
+        ("chip1/ulp.h", "insn", "a,macro"),
+        ("chip2/ulp.h", "insn<duplicate>0", "b,macro"),
+        ("common.h", "insn<duplicate>1", "")
+      )
+      // common.h's own translation unit only declares the union, and each chip's header completes it differently
+      cpg.typeDecl.nameExact("insn_t").aliasTypeFullName.l shouldBe List("insn<duplicate>1")
+    }
+
+    "keep a typedef's alias on the struct that its file includes" in {
+      val cpg = code(
+        "#include \"b/declared.h\"\n#include \"b/undeclared.h\"\nint f(cfg_t c, cfg2_t d) { return c.y + d.z; }\n",
+        "main.c"
+      ).moreCode("struct cfg { int x; };\nenum mode { OFF };\n", "a/board.h")
+        .moreCode("struct cfg { int y; int z; };\nenum mode { LOW, HIGH };\n", "b/cfg.h")
+        .moreCode("#include \"cfg.h\"\nstruct cfg;\ntypedef struct cfg cfg_t;\n", "b/declared.h")
+        .moreCode("#include \"cfg.h\"\ntypedef struct cfg cfg2_t;\ntypedef enum mode mode_t;\n", "b/undeclared.h")
+        .moreCode("#include \"declared.h\"\ntypedef cfg_t cfg3_t;\n", "b/retyped.h")
+      cpg.typeDecl
+        .nameExact("cfg")
+        .map(typeDecl => (typeDecl.filename.replace(java.io.File.separatorChar, '/'), typeDecl.fullName))
+        .sorted
+        .l shouldBe List(("a/board.h", "cfg"), ("b/cfg.h", "cfg<duplicate>0"), ("b/declared.h", "cfg<duplicate>1"))
+      cpg.typeDecl
+        .nameExact("cfg_t", "cfg2_t", "cfg3_t")
+        .map(typeDecl => (typeDecl.name, typeDecl.aliasTypeFullName, typeDecl.member.name.l.sorted.mkString(",")))
+        .sorted
+        .l shouldBe List(
+        ("cfg2_t", Some("cfg<duplicate>0"), "y,z"),
+        ("cfg3_t", Some("cfg<duplicate>0"), "y,z"),
+        ("cfg_t", Some("cfg<duplicate>0"), "y,z")
+      )
+      inside(cpg.typeDecl.nameExact("mode_t").l) { case List(typedefDecl) =>
+        typedefDecl.aliasTypeFullName shouldBe Some("mode<duplicate>0")
+        typedefDecl.member.name.l.sorted shouldBe List("HIGH", "LOW")
+      }
+    }
+
+    "keep a typedef's alias on the declaration of its struct that the typedef's file sees" in {
+      val cpg = code("struct S { int x; };\nvoid fa(struct S p) {}\n", "a.c")
+        .moreCode("#include \"h.h\"\nstruct S { int *q; };\nvoid fb(T p) {}\n", "b.c")
+        .moreCode("struct S;\ntypedef struct S T;\n", "h.h")
+        .moreCode("struct U { int x; };\n", "c.c")
+        .moreCode("typedef struct U U;\nstruct U { int *q; };\n", "d.c")
+        .moreCode("typedef struct U U;\n", "u.h")
+      cpg.typeDecl.nameExact("S").map(typeDecl => (typeDecl.filename, typeDecl.fullName)).sorted.l shouldBe List(
+        ("a.c", "S"),
+        ("b.c", "S<duplicate>0"),
+        ("h.h", "S<duplicate>1")
+      )
+      cpg.typeDecl.nameExact("T").aliasTypeFullName.l shouldBe List("S<duplicate>1")
+      // the typedef in u.h names the struct its own line declares, not c.c's or d.c's definition
+      cpg.typeDecl
+        .nameExact("U")
+        .filter(_.aliasTypeFullName.nonEmpty)
+        .map { typedefDecl =>
+          val aliased = cpg.typeDecl.fullNameExact(typedefDecl.aliasTypeFullName.toList*).l
+          (typedefDecl.filename, aliased.map(_.filename).mkString(","), aliased.flatMap(_.member.name).mkString(","))
+        }
+        .sorted
+        .l shouldBe List(("d.c", "d.c", "q"), ("u.h", "u.h", ""))
+    }
+
+    "keep the alias of a typedef of an array or a pointer on its own file's struct" in {
+      val cpg = code(
+        "struct S { int x; };\ntypedef struct S SA[2];\ntypedef struct S *SP;\ntypedef SA SAA[3];\n",
+        "a.c"
+      )
+        .moreCode("struct S { int *q; };\ntypedef struct S SA[2];\ntypedef struct S *SP;\ntypedef SA SAA[3];\n", "b.c")
+      cpg.typeDecl
+        .nameExact("SA", "SP", "SAA")
+        .map(typeDecl => (typeDecl.filename, typeDecl.name, typeDecl.aliasTypeFullName))
+        .sorted
+        .l shouldBe List(
+        ("a.c", "SA", Some("S[2]")),
+        ("a.c", "SAA", Some("SA[3]")),
+        ("a.c", "SP", Some("S*")),
+        ("b.c", "SA", Some("S<duplicate>0[2]")),
+        ("b.c", "SAA", Some("SA<duplicate>0[3]")),
+        ("b.c", "SP", Some("S<duplicate>0*"))
+      )
+    }
+
+    "keep the alias of a using alias of an alias on its own file's alias" in {
+      val cpg = code("struct S { int x; };\nusing A = S;\nusing B = A;\n", "a.cpp")
+        .moreCode("struct S { int *q; };\nusing A = S;\nusing B = A;\n", "b.cpp")
+      cpg.typeDecl
+        .nameExact("B")
+        .map(typeDecl => (typeDecl.filename, typeDecl.aliasTypeFullName))
+        .sorted
+        .l shouldBe List(("a.cpp", Some("A")), ("b.cpp", Some("A<duplicate>0")))
+    }
+
+    "keep a typedef's alias on its own file's struct when both are declared on one line" in {
+      val cpg = code("typedef struct q q; struct q { int x; };\n", "a.c")
+        .moreCode("typedef struct q q; struct q { int *p; };\n", "b.c")
+      cpg.typeDecl
+        .nameExact("q")
+        .filter(_.aliasTypeFullName.nonEmpty)
+        .map(typedefDecl =>
+          (
+            typedefDecl.filename,
+            cpg.typeDecl.fullNameExact(typedefDecl.aliasTypeFullName.toList*).member.name.mkString(",")
+          )
+        )
+        .sorted
+        .l shouldBe List(("a.c", "x"), ("b.c", "p"))
+    }
   }
 
 }

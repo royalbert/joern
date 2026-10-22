@@ -1,5 +1,6 @@
 package io.joern.c2cpg.astcreation
 
+import io.joern.c2cpg.passes.FullNameUniquenessPass
 import io.joern.x2cpg.{Ast, Defines as X2CpgDefines}
 import io.joern.x2cpg.datastructures.Stack.*
 import io.joern.x2cpg.datastructures.VariableScopeManager
@@ -8,14 +9,17 @@ import io.shiftleft.codepropertygraph.generated.{DispatchTypes, EdgeTypes, Modif
 import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.*
 import org.eclipse.cdt.core.dom.ast.cpp.*
+import org.eclipse.cdt.internal.core.dom.parser.c.ICInternalBinding
 import org.eclipse.cdt.internal.core.dom.parser.cpp.{
   CPPASTAliasDeclaration,
   CPPASTQualifiedName,
   CPPASTSimpleDeclaration,
-  CPPClosureType
+  CPPClosureType,
+  ICPPInternalBinding
 }
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.util.Try
 
@@ -85,8 +89,10 @@ trait AstForTypesCreator { this: AstCreator =>
         else { name }
         val tpe                = registerType(typeFor(declarator))
         val (name_, fullName_) = scopeLocalUniqueName(cleanType(typeDefName), fullName(declarator), "")
-        Ast(typeDeclNode(declarator, name_, registerType(fullName_), filename, code(d), alias = Option(tpe)))
-      case d if parentIsClassDef(d) =>
+        val typeDecl = typeDeclNode(declarator, name_, registerType(fullName_), filename, code(d), alias = Option(tpe))
+        registerAliasTarget(typeDecl, aliasTargetsOf(d.getDeclSpecifier))
+        Ast(typeDecl)
+      case decl if parentIsClassDef(decl) =>
         val tpe       = typeForIASTDeclarator(declaration, declarator, index)
         val accessAst = accessModifierTypeFor(declarator.getName).map(modifierNode(declarator, _)).map(Ast(_)).toList
         val staticAst = staticModifierForMember(declaration, declarator)
@@ -313,7 +319,125 @@ trait AstForTypesCreator { this: AstCreator =>
         code(aliasDeclaration),
         alias = Option(mappedName)
       )
+    registerAliasTarget(typeDeclNode_, aliasTargetsOf(aliasDeclaration.getMappingTypeId.getDeclSpecifier))
     Ast(typeDeclNode_)
+  }
+
+  /** Records where the type decl that the alias of `typeDecl` may name is declared, in the order to try, so that the
+    * alias can follow that type decl when FullNameUniquenessPass makes its fullName unique.
+    */
+  private def registerAliasTarget(typeDecl: NewTypeDecl, aliased: List[IASTNode]): Unit = {
+    val targets = aliased.flatMap { target =>
+      line(target).map(FullNameUniquenessPass.AliasTarget(fileName(target), _, column(target)))
+    }
+    if (targets.nonEmpty) {
+      accumulator.registerAliasTarget(
+        FullNameUniquenessPass
+          .TypeDeclPlace(typeDecl.filename, typeDecl.lineNumber, typeDecl.columnNumber, typeDecl.fullName),
+        targets
+      )
+    }
+  }
+
+  /** The declarations that an alias of the type a type specifier names may name, as CDT resolves it: the struct, union,
+    * class or enum the specifier defines; for a typedef or alias name, its declaration (an alias may be spelled with
+    * that name) and then the type under it; for any other type, its definition, which may be in a file the translation
+    * unit includes, or, if the translation unit holds none, the declaration of the type the file sees instead: the
+    * first one that declares nothing else (`struct S;`), or else the specifier itself (`typedef struct S T;` declares
+    * `struct S` in C). The alias of a type the file sees only declared must not name another file's definition.
+    */
+  private def aliasTargetsOf(spec: IASTDeclSpecifier): List[IASTNode] = spec match {
+    case composite: IASTCompositeTypeSpecifier   => List(composite)
+    case enumeration: IASTEnumerationSpecifier   => List(enumeration)
+    case elaborated: IASTElaboratedTypeSpecifier =>
+      safeGetBinding(elaborated.getName).collect { case tpe: IType => tpe }.flatMap(declarationOfType) match {
+        case Some(declaration) => List(declaration)
+        case None              => List(elaborated)
+      }
+    case named: IASTNamedTypeSpecifier =>
+      safeGetBinding(named).toList.flatMap {
+        case typedef: ITypedef => typedefDeclaration(typedef).toList ++ declarationOfType(typedef)
+        case tpe: IType        => declarationOfType(tpe).toList
+        case _                 => Nil
+      }
+    case _ => Nil
+  }
+
+  /** The definition of a type, or, if the translation unit holds none, the first declaration of its struct, union or
+    * enum that declares nothing else (`struct S;`).
+    */
+  private def declarationOfType(tpe: IType): Option[IASTNode] =
+    definitionOfType(tpe).orElse(tagOf(tpe).flatMap(declarationOnlyOf))
+
+  /** The struct, union or enum a type names, through typedefs and qualifiers. */
+  private def tagOf(tpe: IType): Option[IBinding] = tpe match {
+    case typedef: ITypedef                    => safeCdtCall(typedef.getType).flatMap(tagOf)
+    case qualified: IQualifierType            => safeCdtCall(qualified.getType).flatMap(tagOf)
+    case tag: (ICompositeType | IEnumeration) => Option(tag)
+    case _                                    => None
+  }
+
+  /** The first declaration of a struct, union or enum that declares nothing else (`struct S;`), which is where
+    * `astsForElaboratedType` creates its type decl.
+    */
+  private def declarationOnlyOf(tag: IBinding): Option[IASTNode] =
+    safeCdtCall(cdtAst.getDeclarationsInAST(tag)).map(_.toList).getOrElse(Nil).map(_.getParent).collectFirst {
+      case spec: IASTElaboratedTypeSpecifier
+          if spec.getParent.isInstanceOf[IASTSimpleDeclaration] &&
+            spec.getParent.asInstanceOf[IASTSimpleDeclaration].getDeclarators.isEmpty =>
+        spec
+    }
+
+  /** The declarator of a typedef, or the alias declaration of a C++ alias (`using V = int*;`), in this translation unit
+    * or a file it includes: where its type decl is created.
+    */
+  private def typedefDeclaration(typedef: ITypedef): Option[IASTNode] = {
+    val declarations = safeCdtCall(cdtAst.getDeclarationsInAST(typedef)).map(_.toList).getOrElse(Nil).map(_.getParent)
+    declarations.distinct match {
+      case List(declarator: IASTDeclarator)                => Option(declarator)
+      case List(aliasDeclaration: ICPPASTAliasDeclaration) => Option(aliasDeclaration)
+      case _                                               => None
+    }
+  }
+
+  /** The definition of a struct, union, class or enum type, through typedefs and qualifiers. A C struct, union or enum
+    * that CDT first met in a declaration such as `struct S;` finds its definition only when asked for its scope or its
+    * enumerators, so these are asked for first.
+    */
+  private def definitionOfType(tpe: IType): Option[IASTNode] = tpe match {
+    case typedef: ITypedef             => safeCdtCall(typedef.getType).flatMap(definitionOfType)
+    case qualified: IQualifierType     => safeCdtCall(qualified.getType).flatMap(definitionOfType)
+    case compositeType: ICompositeType =>
+      safeCdtCall(compositeType.getCompositeScope)
+        .flatMap(scope => safeCdtCall(scope.getScopeName))
+        .collect { case name: IASTName => name }
+        .flatMap(specifierOf)
+    case enumeration: IEnumeration =>
+      val definition = safeCdtCall(enumeration.getEnumerators).flatMap { _ =>
+        enumeration match {
+          case cEnumeration: ICInternalBinding     => safeCdtCall(cEnumeration.getDefinition)
+          case cppEnumeration: ICPPInternalBinding => safeCdtCall(cppEnumeration.getDefinition)
+          case _                                   => None
+        }
+      }
+      definition.flatMap(specifierOf)
+    case _ => None
+  }
+
+  /** The specifier that the name of a struct, union, class or enum definition belongs to. */
+  @tailrec
+  private def specifierOf(node: IASTNode): Option[IASTNode] = node match {
+    case null           => None
+    case name: IASTName => specifierOf(name.getParent)
+    case other          => Option(other)
+  }
+
+  /** The declarator of the typedef that declares a struct, union or enum, as `T` in `typedef struct S {...} T;`. */
+  private def typedefDeclarator(typeSpecifier: IASTDeclSpecifier, decls: List[IASTDeclarator]): Option[IASTNode] = {
+    typeSpecifier.getParent match {
+      case declaration: IASTSimpleDeclaration if isTypeDef(declaration) => decls.headOption
+      case _                                                            => None
+    }
   }
 
   protected def astForASMDeclaration(asm: IASTASMDeclaration): Ast = Ast(unknownNode(asm, code(asm)))
@@ -523,6 +647,7 @@ trait AstForTypesCreator { this: AstCreator =>
       case other =>
         typeDeclNode(other, name, fullName, filename, codeString, alias = alias)
     }
+    if (alias.nonEmpty) registerAliasTarget(typeDecl, typedefDeclarator(typeSpecifier, decls).toList)
 
     // [class.pre]: `final` forbids deriving from the class, so no further override of its members can exist.
     val finalModifier = typeSpecifier match {
@@ -665,6 +790,7 @@ trait AstForTypesCreator { this: AstCreator =>
     val enumTypeFullName = registerType(deAliasedFullName)
     val typeDecl         =
       typeDeclNode(typeSpecifier, deAliasedName, enumTypeFullName, filename, codeString, alias = newAlias)
+    if (newAlias.nonEmpty) registerAliasTarget(typeDecl, typedefDeclarator(typeSpecifier, decls).toList)
     val typeRefNodeMaybe = typeRefIdStack.headOption match {
       case None => Some(typeRefNode(typeSpecifier, codeString, fullName))
       case _    => None

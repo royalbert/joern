@@ -26,10 +26,21 @@ import org.slf4j.LoggerFactory
   *
   * Instead , this pass runs after all methods, type decls, and namespaces have been added to the CPG, identifies
   * duplicates, and appends unique suffixes to ensure each one can be uniquely identified. Calls to static methods
-  * affected by this are also updated to reflect the new method fullName, and so are type decl aliases that name a
-  * renamed type decl of their own file.
+  * affected by this are also updated to reflect the new method fullName, and so are type decl aliases whose type decl
+  * is renamed (see `aliasTargets`).
+  *
+  * @param aliasTargets
+  *   for type decls with an alias, the places where the type decl that the alias names may be declared, in the order to
+  *   try them, as the AST creation resolved the alias (`AstCreationPass.aliasTargets`)
   */
-class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
+class FullNameUniquenessPass private[c2cpg] (
+  cpg: Cpg,
+  aliasTargets: Map[FullNameUniquenessPass.TypeDeclPlace, List[FullNameUniquenessPass.AliasTarget]]
+) extends CpgPass(cpg) {
+
+  def this(cpg: Cpg) = this(cpg, Map.empty)
+
+  import FullNameUniquenessPass.*
 
   private type AffectedNodeType = Method | TypeDecl | NamespaceBlock
   private val logger = LoggerFactory.getLogger(classOf[FullNameUniquenessPass])
@@ -115,26 +126,31 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
     }
   }
 
-  /** Renames duplicate type decl fullNames, and keeps each alias on the type decl of its own file that it names.
+  /** Renames duplicate type decl fullNames, and keeps each alias on the type decl that it names.
     *
     * With `typedef struct _reg {...} reg;` in two files, the second file's struct and typedef become `_reg<duplicate>0`
     * and `reg<duplicate>0`, while their aliases would still name `_reg` and `reg`, which are the first file's type
-    * decls. An alias is therefore resolved to the other type decl with that fullName in the same file (with
-    * `typedef struct S {...} S;` the alias of the typedef `S` is the struct, not the typedef itself) and, if that type
-    * decl is renamed, follows its new fullName. Each new fullName an alias names gets a TYPE node, so that the alias
-    * can be linked.
+    * decls. An alias is therefore resolved to the type decl of its name (without the pointer, array or function parts
+    * that follow it) at the first of the places where the AST creation found the aliased type declared (`aliasTargets`)
+    * that holds one: the struct or typedef of the same declaration, the typedef or alias that the alias names, or the
+    * definition that the alias's file sees, in that file or in a file it includes, or else the declaration of the type
+    * that the file sees (`struct S;`). If that type decl is renamed, the alias follows its new fullName, keeping those
+    * parts (`S<duplicate>0[2]` for `S[2]`). Each new fullName an alias names gets a TYPE node, so that the alias can be
+    * linked.
     */
   private def handleTypeDecls(dstGraph: DiffGraphBuilder): Unit = {
-    val typeDecls         = cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName).l
-    val renamed           = handleDuplicateFullNames(typeDecls.iterator, PropertyNames.FullName, dstGraph)
-    val byFileAndFullName = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.fullName))
-    val renamedAliases    = typeDecls.flatMap { typeDecl =>
-      typeDecl.aliasTypeFullName.flatMap { alias =>
-        byFileAndFullName.getOrElse((typeDecl.filename, alias), Nil).filterNot(_ == typeDecl) match {
-          case List(aliased) => renamed.get(aliased).map(newAlias => (typeDecl, newAlias, aliased.name))
-          case _             => None
-        }
-      }
+    val typeDecls      = cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName).l
+    val renamed        = handleDuplicateFullNames(typeDecls.iterator, PropertyNames.FullName, dstGraph)
+    val byPlace        = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.lineNumber, typeDecl.fullName))
+    val renamedAliases = typeDecls.flatMap { typeDecl =>
+      val place = TypeDeclPlace(typeDecl.filename, typeDecl.lineNumber, typeDecl.columnNumber, typeDecl.fullName)
+      for {
+        alias <- typeDecl.aliasTypeFullName
+        name = baseTypeName(alias)
+        targets <- aliasTargets.get(place)
+        aliased <- targets.iterator.flatMap(typeDeclAt(byPlace, _, name, typeDecl)).nextOption()
+        newName <- renamed.get(aliased)
+      } yield (typeDecl, newName + alias.drop(name.length), aliased.name + alias.drop(name.length))
     }
     renamedAliases.foreach { case (typeDecl, newAlias, _) =>
       dstGraph.setNodeProperty(typeDecl, PropertyNames.AliasTypeFullName, newAlias)
@@ -148,6 +164,25 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
       .foreach { case (newAlias, name) =>
         dstGraph.addNode(NewType().name(name).fullName(newAlias).typeDeclFullName(newAlias))
       }
+  }
+
+  /** The type decl named `name` at an alias target other than `typeDecl` itself. Several type decls of one name can
+    * share a line, as `struct n` and its definition in `typedef struct n n; struct n {...};`; the column tells them
+    * apart.
+    */
+  private def typeDeclAt(
+    byPlace: Map[(String, Option[Int], String), List[TypeDecl]],
+    target: AliasTarget,
+    name: String,
+    typeDecl: TypeDecl
+  ): Option[TypeDecl] = {
+    val atLine = byPlace.getOrElse((target.filename, Option(target.line), name), Nil).filterNot(_ == typeDecl)
+    onlyOne(atLine).orElse(onlyOne(atLine.filter(_.columnNumber == target.column)))
+  }
+
+  private def onlyOne(typeDecls: List[TypeDecl]): Option[TypeDecl] = typeDecls match {
+    case List(typeDecl) => Option(typeDecl)
+    case _              => None
   }
 
   /** Renames duplicate fullNames and returns the new fullName of each renamed node. */
@@ -168,5 +203,26 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
       }
     }.toMap
   }
+
+}
+
+object FullNameUniquenessPass {
+
+  /** A type decl with an alias, by the file, line, column and fullName it is created with. */
+  private[c2cpg] final case class TypeDeclPlace(
+    filename: String,
+    line: Option[Int],
+    column: Option[Int],
+    fullName: String
+  )
+
+  /** The file, line and column of a declaration that a type decl's alias may name, as CDT resolves the aliased type. */
+  private[c2cpg] final case class AliasTarget(filename: String, line: Int, column: Option[Int])
+
+  /** The name a type is spelled from, without the pointer, reference, array or function parts that follow it: `Value`
+    * for `Value*` or `Value[4]`.
+    */
+  private[c2cpg] def baseTypeName(typeFullName: String): String =
+    typeFullName.takeWhile(char => !"*&[(".contains(char)).trim
 
 }
