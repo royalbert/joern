@@ -341,6 +341,22 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
         .sorted
         .l shouldBe List(("a.c", "x"), ("b.c", "p"))
     }
+
+    "keep a typedef's alias on the definition that follows a declaration of its struct" in {
+      val cpg = code(
+        "struct S;\ntypedef struct S S_t;\nstruct S { int a; int b; };\nint f(S_t v) { return v.a + v.b; }\n",
+        "s.c"
+      )
+      cpg.typeDecl.nameExact("S").map(typeDecl => (typeDecl.lineNumber, typeDecl.fullName)).sorted.l shouldBe List(
+        (Some(1), "S"),
+        (Some(3), "S<duplicate>0")
+      )
+      inside(cpg.typeDecl.nameExact("S_t").l) { case List(typedefDecl) =>
+        typedefDecl.aliasTypeFullName shouldBe Some("S<duplicate>0")
+        typedefDecl.member.name.l.sorted shouldBe List("a", "b")
+      }
+      cpg.fieldAccess.referencedMember.name.l.sorted shouldBe List("a", "b")
+    }
   }
 
 }
