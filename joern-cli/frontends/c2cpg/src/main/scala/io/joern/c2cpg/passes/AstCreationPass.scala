@@ -39,7 +39,9 @@ object AstCreationPass {
     headerIncludes: mutable.LinkedHashMap[String, HeaderFileParserLanguage] = mutable.LinkedHashMap.empty,
     private[c2cpg] val aliasTargets: mutable.LinkedHashMap[FullNameUniquenessPass.TypeDeclPlace, List[
       FullNameUniquenessPass.AliasTarget
-    ]] = mutable.LinkedHashMap.empty
+    ]] = mutable.LinkedHashMap.empty,
+    private[c2cpg] val typeUses: mutable.LinkedHashMap[FullNameUniquenessPass.TypeUse, FullNameUniquenessPass.TypePlace] =
+      mutable.LinkedHashMap.empty
   ) {
 
     /** Each method's full name, with the signature of an overridden method it is bound under besides its own. */
@@ -66,6 +68,10 @@ object AstCreationPass {
       targets: List[FullNameUniquenessPass.AliasTarget]
     ): Unit = {
       aliasTargets.getOrElseUpdate(typeDecl, targets)
+    }
+
+    private[c2cpg] def registerTypeUse(use: FullNameUniquenessPass.TypeUse, place: FullNameUniquenessPass.TypePlace): Unit = {
+      typeUses.getOrElseUpdate(use, place)
     }
 
     /** Updates the parser language information for a header file.
@@ -98,6 +104,7 @@ object AstCreationPass {
       overrideSignatures ++= other.overrideSignatures
       other.headerIncludes.foreach { case (path, lang) => updateHeaderFileParserLanguage(path, lang) }
       other.aliasTargets.foreach { case (typeDecl, target) => aliasTargets.getOrElseUpdate(typeDecl, target) }
+      other.typeUses.foreach { case (use, place) => typeUses.getOrElseUpdate(use, place) }
     }
   }
 
@@ -142,6 +149,9 @@ class AstCreationPass(
   private[c2cpg] def aliasTargets()
     : Map[FullNameUniquenessPass.TypeDeclPlace, List[FullNameUniquenessPass.AliasTarget]] =
     _finalAccumulator.aliasTargets.toMap
+
+  private[c2cpg] def typeUses(): Map[FullNameUniquenessPass.TypeUse, FullNameUniquenessPass.TypePlace] =
+    _finalAccumulator.typeUses.toMap
 
   override def createAccumulator(): Accumulator = Accumulator()
 

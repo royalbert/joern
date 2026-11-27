@@ -49,6 +49,9 @@ class AstCreator(
   // Each class's TYPE_DECL with the full name of each of its virtual bases; the AstCreationPass tags them
   protected val virtualBases: mutable.ArrayBuffer[(NewTypeDecl, String)] = mutable.ArrayBuffer.empty
 
+  /** The type names this file's nodes are typed with, in the order they were first registered. */
+  protected val typeNamesUsed: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty
+
   def createAst(): DiffGraphBuilder = {
     val fileContent = if (!config.disableFileContent) Option(cdtAst.getRawSignature) else None
     val fileNode    = NewFile().name(fileName(cdtAst)).order(0)
@@ -57,6 +60,7 @@ class AstCreator(
     Ast.storeInDiffGraph(ast, diffGraph)
     scope.createVariableReferenceLinks(diffGraph, filename)
     accumulator.registerVirtualBases(virtualBases)
+    registerTypeUses()
     diffGraph
   }
 

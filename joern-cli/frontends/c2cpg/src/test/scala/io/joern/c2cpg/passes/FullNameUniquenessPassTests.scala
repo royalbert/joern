@@ -357,6 +357,120 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
       }
       cpg.fieldAccess.referencedMember.name.l.sorted shouldBe List("a", "b")
     }
+
+    "type each use of a typedef name with the typedef its own file sees" in {
+      val cpg = code(
+        """
+          |typedef int Value;
+          |Value first(Value v) { Value w = v; return w; }
+          |""".stripMargin,
+        "a.c"
+      ).moreCode(
+        """
+          |typedef int *Value;
+          |struct Holder { Value held; Value *many; };
+          |Value second(Value v) { Value w = v; return w; }
+          |""".stripMargin,
+        "b.c"
+      )
+      cpg.typeDecl.nameExact("Value").map(typeDecl => (typeDecl.filename, typeDecl.fullName)).sorted.l shouldBe List(
+        ("a.c", "Value"),
+        ("b.c", "Value<duplicate>0")
+      )
+      cpg.method.nameExact("first").parameter.typeFullName.l shouldBe List("Value")
+      cpg.method.nameExact("first").local.typeFullName.l shouldBe List("Value")
+      // a return is typed with the type its own file's typedef names, as the method's signature spells it
+      cpg.method.nameExact("first").methodReturn.typeFullName.l shouldBe List("int")
+      cpg.method.nameExact("second").parameter.typeFullName.l shouldBe List("Value<duplicate>0")
+      cpg.method.nameExact("second").local.typeFullName.l shouldBe List("Value<duplicate>0")
+      cpg.method.nameExact("second").methodReturn.typeFullName.l shouldBe List("int*")
+      cpg.method.nameExact("second").ast.isIdentifier.typeFullName.distinct.l shouldBe List("Value<duplicate>0")
+      cpg.typeDecl.nameExact("Holder").member.map(member => (member.name, member.typeFullName)).sorted.l shouldBe List(
+        ("held", "Value<duplicate>0"),
+        ("many", "Value<duplicate>0*")
+      )
+      cpg.typ.fullNameExact("Value<duplicate>0", "Value<duplicate>0*").fullName.sorted.l shouldBe List(
+        "Value<duplicate>0",
+        "Value<duplicate>0*"
+      )
+      cpg.method.nameExact("second").parameter.evalTypeOut.fullName.l shouldBe List("Value<duplicate>0")
+    }
+
+    "type a use of a typedef name with the typedef in the header its file includes" in {
+      val cpg = code("typedef int Value;", "a.h")
+        .moreCode("typedef int *Value;", "b.h")
+        .moreCode(
+          """
+            |#include "b.h"
+            |void useB(Value v) { }
+            |""".stripMargin,
+          "b.c"
+        )
+        .moreCode(
+          """
+            |#include "a.h"
+            |void useA(Value v) { }
+            |""".stripMargin,
+          "c.c"
+        )
+      cpg.typeDecl.nameExact("Value").map(typeDecl => (typeDecl.filename, typeDecl.fullName)).sorted.l shouldBe List(
+        ("a.h", "Value"),
+        ("b.h", "Value<duplicate>0")
+      )
+      cpg.method.nameExact("useA").parameter.typeFullName.l shouldBe List("Value")
+      cpg.method.nameExact("useB").parameter.typeFullName.l shouldBe List("Value<duplicate>0")
+    }
+
+    "type each use of a struct tag with the struct its own file defines" in {
+      val cpg = code(
+        """
+          |struct Same { int x; };
+          |void first(struct Same s) { struct Same t = s; }
+          |""".stripMargin,
+        "a.c"
+      ).moreCode(
+        """
+          |struct Same { int *x; };
+          |void second(struct Same s) { struct Same t = s; }
+          |""".stripMargin,
+        "b.c"
+      )
+      cpg.method.nameExact("first").parameter.typeFullName.l shouldBe List("Same")
+      cpg.method.nameExact("first").local.typeFullName.l shouldBe List("Same")
+      cpg.method.nameExact("second").parameter.typeFullName.l shouldBe List("Same<duplicate>0")
+      cpg.method.nameExact("second").local.typeFullName.l shouldBe List("Same<duplicate>0")
+      cpg.method.nameExact("second").parameter.evalTypeOut.referencedTypeDecl.member.typeFullName.l shouldBe List(
+        "int*"
+      )
+    }
+
+    "type a use of a typedef that shares its struct's name with its own file's struct" in {
+      val cpg = code(
+        """
+          |typedef struct S { int a; } S;
+          |void first(S s) { }
+          |""".stripMargin,
+        "a.c"
+      ).moreCode(
+        """
+          |typedef struct S { int *x; } S;
+          |void second(S s) { }
+          |""".stripMargin,
+        "b.c"
+      )
+      val List(firstType)  = cpg.method.nameExact("first").parameter.typeFullName.l
+      val List(secondType) = cpg.method.nameExact("second").parameter.typeFullName.l
+      cpg.typeDecl.fullNameExact(firstType).filename.l shouldBe List("a.c")
+      cpg.typeDecl.fullNameExact(secondType).filename.l shouldBe List("b.c")
+      cpg.typeDecl.fullNameExact(secondType).member.name.l shouldBe List("x")
+    }
+
+    "leave a use alone when its file sees no declaration of the name" in {
+      val cpg = code("typedef int Value;", "a.c")
+        .moreCode("typedef int *Value;", "b.c")
+        .moreCode("void unseen(Value v) { }", "c.c")
+      cpg.method.nameExact("unseen").parameter.typeFullName.l shouldBe List("Value")
+    }
   }
 
 }

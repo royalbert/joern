@@ -339,6 +339,46 @@ trait AstForTypesCreator { this: AstCreator =>
     }
   }
 
+  /** Records, for each struct, union, enum or typedef name this file's nodes are typed with, where the declaration of
+    * that name which the file sees is: CDT looks the name up in the translation unit, so through the files it includes.
+    * FullNameUniquenessPass types the file's nodes with that declaration's new fullName when it renames it. A name that
+    * is qualified, a template, or not declared in reach is not recorded, nor is a name that is both a struct, union or
+    * enum and an unrelated typedef, since its type name does not tell which a node means.
+    */
+  protected def registerTypeUses(): Unit = {
+    val file = fileName(cdtAst)
+    typeNamesUsed.iterator
+      .map(FullNameUniquenessPass.baseTypeName)
+      .filter(name => name.nonEmpty && !name.exists(".<>: ".contains(_)))
+      .distinct
+      .foreach { name =>
+        placeOfTypeNamed(name)
+          .foreach(place => accumulator.registerTypeUse(FullNameUniquenessPass.TypeUse(file, name), place))
+      }
+  }
+
+  /** Where the declaration of the type `name` that the translation unit sees is: the definition of the struct, union or
+    * enum of that name, when no typedef of the name aliases another type, or else the declaration of the one typedef of
+    * that name.
+    */
+  private def placeOfTypeNamed(name: String): Option[FullNameUniquenessPass.TypePlace] = {
+    val bindings   = safeCdtCall(cdtAst.getScope.find(name, cdtAst)).map(_.toList).getOrElse(Nil)
+    val composites = bindings.collect { case tpe: (ICompositeType | IEnumeration) => tpe }.flatMap(definitionOfType)
+    val typedefs   = bindings.collect { case typedef: ITypedef => typedef }
+    def placeOf(node: IASTNode, isComposite: Boolean) =
+      line(node).map(FullNameUniquenessPass.TypePlace(fileName(node), _, isComposite))
+    composites.distinct match {
+      case List(composite) if typedefs.forall(definitionOfType(_).contains(composite)) =>
+        placeOf(composite, isComposite = true)
+      case Nil =>
+        typedefs.flatMap(typedefDeclaration).distinct match {
+          case List(declarator) => placeOf(declarator, isComposite = false)
+          case _                => None
+        }
+      case _ => None
+    }
+  }
+
   /** The declarations that an alias of the type a type specifier names may name, as CDT resolves it: the struct, union,
     * class or enum the specifier defines; for a typedef or alias name, its declaration (an alias may be spelled with
     * that name) and then the type under it; for any other type, its definition, which may be in a file the translation

@@ -113,6 +113,7 @@ trait AstCreatorHelper { this: AstCreator =>
   protected def registerType(typeName: String): String = {
     val fixedTypeName = replaceQualifiedNameSeparator(typeName)
     accumulator.registerType(fixedTypeName)
+    typeNamesUsed.add(fixedTypeName)
     fixedTypeName
   }
 
