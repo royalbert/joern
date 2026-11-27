@@ -339,44 +339,232 @@ trait AstForTypesCreator { this: AstCreator =>
     }
   }
 
-  /** Records, for each struct, union, enum or typedef name this file's nodes are typed with, where the declaration of
-    * that name which the file sees is: CDT looks the name up in the translation unit, so through the files it includes.
-    * FullNameUniquenessPass types the file's nodes with that declaration's new fullName when it renames it. A name that
-    * is qualified, a template, or not declared in reach is not recorded, nor is a name that is both a struct, union or
-    * enum and an unrelated typedef, since its type name does not tell which a node means.
+  /** A type name whose uses in a file do not all mean one declaration, so that each use is placed by the type of the
+    * declaration it comes from: a struct, union or enum tag that is also the name of a typedef of another type, as
+    * `struct value` and `typedef long value;` in C, where tags and typedef names do not clash; or a name that a
+    * function body of the file declares a type of, which hides the declaration of the name outside it.
+    *
+    * @param places
+    *   each struct, union, enum or typedef the name can mean, with the place of its declaration
     */
-  protected def registerTypeUses(): Unit = {
-    val file = fileName(cdtAst)
-    typeNamesUsed.iterator
-      .map(FullNameUniquenessPass.baseTypeName)
-      .filter(name => name.nonEmpty && !name.exists(".<>: ".contains(_)))
-      .distinct
-      .foreach { name =>
-        placeOfTypeNamed(name)
-          .foreach(place => accumulator.registerTypeUse(FullNameUniquenessPass.TypeUse(file, name), place))
-      }
+  private final case class NamePlacedPerDeclaration(
+    name: String,
+    places: List[(IBinding, FullNameUniquenessPass.TypePlace)]
+  ) {
+
+    /** The place of the declaration that a use of the type `tpe` means, if `tpe` is one of the name's types. */
+    def placeFor(tpe: IType): Option[FullNameUniquenessPass.TypePlace] =
+      places.collectFirst { case (binding, place) if binding == tpe => place }
   }
 
-  /** Where the declaration of the type `name` that the translation unit sees is: the definition of the struct, union or
-    * enum of that name, when no typedef of the name aliases another type, or else the declaration of the one typedef of
-    * that name.
+  /** Records, for each struct, union, enum or typedef name this file's nodes are typed with, where the declaration of
+    * that name which the file sees is: CDT looks the name up in the translation unit, so through the files it includes,
+    * and a qualified C++ name through its namespaces and classes. FullNameUniquenessPass types the file's nodes with
+    * that declaration's new fullName when it renames it. A template or a name not declared in reach is not recorded. A
+    * name that is both a tag and an unrelated typedef, or that a function body declares a type of, is recorded per
+    * declaration that uses it (`TypeUseAt`), since its type name does not tell which a node means.
     */
-  private def placeOfTypeNamed(name: String): Option[FullNameUniquenessPass.TypePlace] = {
-    val bindings   = safeCdtCall(cdtAst.getScope.find(name, cdtAst)).map(_.toList).getOrElse(Nil)
-    val composites = bindings.collect { case tpe: (ICompositeType | IEnumeration) => tpe }.flatMap(definitionOfType)
-    val typedefs   = bindings.collect { case typedef: ITypedef => typedef }
-    def placeOf(node: IASTNode, isComposite: Boolean) =
-      line(node).map(FullNameUniquenessPass.TypePlace(fileName(node), _, isComposite))
-    composites.distinct match {
-      case List(composite) if typedefs.forall(definitionOfType(_).contains(composite)) =>
-        placeOf(composite, isComposite = true)
-      case Nil =>
-        typedefs.flatMap(typedefDeclaration).distinct match {
-          case List(declarator) => placeOf(declarator, isComposite = false)
-          case _                => None
+  protected def registerTypeUses(): Unit = {
+    val file            = fileName(cdtAst)
+    val declaredInBlock = typesDeclaredInFunctionBodies(file)
+    val perDeclaration  = typeNamesUsed.iterator
+      .map(FullNameUniquenessPass.baseTypeName)
+      .filter(name => name.nonEmpty && !name.exists("<>: ".contains(_)) && !isUnnamedMemberTypeName(name))
+      .distinct
+      .flatMap { name =>
+        val bindings  = bindingsOfTypeNamed(name)
+        val tags      = bindings.collect { case tpe: (ICompositeType | IEnumeration) => tpe }
+        val typedefs  = bindings.collect { case typedef: ITypedef => typedef }
+        val unrelated = typedefs.filterNot(typedef => tags.exists(tag => aliasesType(typedef, tag)))
+        val inBlocks  = declaredInBlock.getOrElse(name, Nil).flatMap(binding => placeOfType(binding).map((binding, _)))
+        val outside   = if (tags.isEmpty || unrelated.isEmpty) {
+          val place = placeOfTypeNamed(tags, typedefs)
+          place.foreach(place => accumulator.registerTypeUse(FullNameUniquenessPass.TypeUse(file, name), place))
+          place.toList.flatMap(place => (tags ++ typedefs).map((_, place)))
+        } else {
+          (placeOfTag(tags, Nil), placeOfTypedef(unrelated)) match {
+            case (Some(tagPlace), Some(typedefPlace)) => tags.map((_, tagPlace)) ++ unrelated.map((_, typedefPlace))
+            case _                                    => Nil
+          }
+        }
+        val placedPerDeclaration = inBlocks.nonEmpty || (tags.nonEmpty && unrelated.nonEmpty && outside.nonEmpty)
+        Option.when(placedPerDeclaration)(NamePlacedPerDeclaration(name, outside ++ inBlocks))
+      }
+      .toList
+    if (perDeclaration.nonEmpty) registerTypeUsesByDeclaration(file, perDeclaration)
+  }
+
+  /** The structs, unions, enums and typedefs that the function bodies of this file declare, by name. A use of the name
+    * in such a body means that declaration, which hides any outside it, so the name is placed per declaration; C++
+    * local classes and C block-scope typedefs and tags are told apart by FullNameUniquenessPass as `S<duplicate>N`.
+    */
+  private def typesDeclaredInFunctionBodies(file: String): Map[String, List[IBinding]] = {
+    val declared                  = mutable.LinkedHashMap.empty[String, List[IBinding]]
+    def add(name: IASTName): Unit = if (isInFunctionBody(name)) {
+      safeGetBinding(name).collect { case binding: (ICompositeType | IEnumeration | ITypedef) => binding }.foreach {
+        binding =>
+          val key = replaceQualifiedNameSeparator(binding.getName)
+          if (!declared.getOrElse(key, Nil).contains(binding)) declared(key) = declared.getOrElse(key, Nil) :+ binding
+      }
+    }
+    val visitor = new ASTVisitor() {
+      shouldVisitDeclSpecifiers = true
+      shouldVisitDeclarators = true
+      override def visit(specifier: IASTDeclSpecifier): Int = {
+        specifier match {
+          case composite: IASTCompositeTypeSpecifier if shortName(composite).nonEmpty     => add(composite.getName)
+          case enumeration: IASTEnumerationSpecifier if shortName(enumeration).nonEmpty   => add(enumeration.getName)
+          case elaborated: IASTElaboratedTypeSpecifier if declaresOnlyTheType(elaborated) => add(elaborated.getName)
+          case _                                                                          =>
+        }
+        ASTVisitor.PROCESS_CONTINUE
+      }
+      override def visit(declarator: IASTDeclarator): Int = {
+        declarator.getParent match {
+          case declaration: IASTSimpleDeclaration if isTypeDef(declaration) => add(declarator.getName)
+          case _                                                            =>
+        }
+        ASTVisitor.PROCESS_CONTINUE
+      }
+    }
+    // Only this file's own declarations hold its function bodies; the files it includes are not walked.
+    cdtAst.getDeclarations(true).iterator.filterNot(isIncludedNode).foreach(_.accept(visitor))
+    declared.toMap
+  }
+
+  /** Whether `node` is inside the body of a function definition, not in its parameters or return type. */
+  private def isInFunctionBody(node: IASTNode): Boolean = {
+    Iterator.iterate(node)(_.getParent).takeWhile(_ != null).sliding(2).exists {
+      case Seq(child, definition: IASTFunctionDefinition) => definition.getBody == child
+      case _                                              => false
+    }
+  }
+
+  /** Whether `name` is only c2cpg's name for unnamed member types (`O.m0`), which CDT finds no type by. In C++ a nested
+    * class can have the declarator's name (`struct O { struct in {...}; struct {...} in; };`), and is looked up.
+    */
+  private def isUnnamedMemberTypeName(name: String): Boolean =
+    unnamedMemberTypeNames.contains(name) && !namedTypeFullNames.contains(name)
+
+  /** Whether an elaborated specifier declares its type and nothing else, as `struct S;`. */
+  private def declaresOnlyTheType(elaborated: IASTElaboratedTypeSpecifier): Boolean = elaborated.getParent match {
+    case declaration: IASTSimpleDeclaration => declaration.getDeclarators.isEmpty
+    case _                                  => false
+  }
+
+  /** The place of the declaration of one struct, union, enum or typedef. */
+  private def placeOfType(binding: IBinding): Option[FullNameUniquenessPass.TypePlace] = binding match {
+    case typedef: ITypedef => placeOfTypedef(List(typedef))
+    case tag               => placeOfTag(List(tag), Nil)
+  }
+
+  /** The bindings that the type name `name` can mean, looked up in the translation unit's scope, and for a qualified
+    * C++ name (`ns.S`, `Outer.Inner`) in the scopes of the namespaces and classes it names.
+    */
+  private def bindingsOfTypeNamed(name: String): List[IBinding] = {
+    def find(scope: IScope, part: String)          = safeCdtCall(scope.find(part, cdtAst)).map(_.toList).getOrElse(Nil)
+    def scopeOf(binding: IBinding): Option[IScope] = binding match {
+      case namespace: ICPPNamespace  => safeCdtCall(namespace.getNamespaceScope)
+      case composite: ICompositeType => safeCdtCall(composite.getCompositeScope)
+      case _                         => None
+    }
+    val parts  = name.split('.').toList
+    val scopes = parts.init.foldLeft(Option(cdtAst.getScope).toList) { (scopes, part) =>
+      scopes.flatMap(find(_, part)).flatMap(scopeOf)
+    }
+    scopes.flatMap(find(_, parts.last))
+  }
+
+  /** Whether a typedef names the struct, union or enum `tag`, through typedefs and qualifiers. */
+  private def aliasesType(typedef: ITypedef, tag: IBinding): Boolean = {
+    @tailrec
+    def aliased(tpe: IType): IType = tpe match {
+      case typedef: ITypedef         => aliased(typedef.getType)
+      case qualified: IQualifierType => aliased(qualified.getType)
+      case other                     => other
+    }
+    safeCdtCall(aliased(typedef.getType)).exists {
+      case tpe: IBinding => tpe == tag
+      case _             => false
+    }
+  }
+
+  /** Where the declaration of a type name that the translation unit sees is: the struct, union or enum of that name,
+    * when every typedef of the name aliases it, or else the one typedef of that name.
+    */
+  private def placeOfTypeNamed(
+    tags: List[IBinding],
+    typedefs: List[ITypedef]
+  ): Option[FullNameUniquenessPass.TypePlace] =
+    if (tags.isEmpty) placeOfTypedef(typedefs) else placeOfTag(tags, typedefs)
+
+  /** The definition of the struct, union or enum, or, when the translation unit holds none, its first declaration
+    * (`struct S;`): that is the type the file sees, an incomplete one. With neither, as for `typedef struct S S;`
+    * alone, the typedef of the name.
+    */
+  private def placeOfTag(tags: List[IBinding], typedefs: List[ITypedef]): Option[FullNameUniquenessPass.TypePlace] =
+    tags.collect { case tpe: IType => tpe }.flatMap(definitionOfType).distinct match {
+      case List(definition) => placeOf(definition, isComposite = true)
+      case Nil              =>
+        tags.flatMap(declarationOnlyOf).headOption match {
+          case Some(declaration) => placeOf(declaration, isComposite = true)
+          case None              => placeOfTypedef(typedefs)
         }
       case _ => None
     }
+
+  private def placeOfTypedef(typedefs: List[ITypedef]): Option[FullNameUniquenessPass.TypePlace] =
+    typedefs.flatMap(typedefDeclaration).distinct match {
+      case List(declarator) => placeOf(declarator, isComposite = false)
+      case _                => None
+    }
+
+  private def placeOf(node: IASTNode, isComposite: Boolean): Option[FullNameUniquenessPass.TypePlace] =
+    line(node).map(FullNameUniquenessPass.TypePlace(fileName(node), _, isComposite, column(node)))
+
+  /** Records, for each declaration of this file whose type is spelled with one of `names`, which of the tag and the
+    * typedef it means: CDT's type of the variable, parameter, member or function, without its pointer, array, reference
+    * and qualifier layers, is the one or the other. The place is keyed as the declaration's node is created: a
+    * parameter at its parameter declaration, a function's return at its definition, others at their declarator.
+    */
+  private def registerTypeUsesByDeclaration(file: String, names: List[NamePlacedPerDeclaration]): Unit = {
+    @tailrec
+    def base(tpe: IType): IType = tpe match {
+      case pointer: IPointerType        => base(pointer.getType)
+      case array: IArrayType            => base(array.getType)
+      case reference: ICPPReferenceType => base(reference.getType)
+      case qualified: IQualifierType    => base(qualified.getType)
+      case other                        => other
+    }
+    def register(declarator: IASTDeclarator): Unit = {
+      val declared = (declarator.getParent, safeGetBinding(declarator.getName)) match {
+        case (definition: IASTFunctionDefinition, Some(function: IFunction)) =>
+          safeCdtCall(function.getType.getReturnType).map((definition, "", _))
+        case (parameter: IASTParameterDeclaration, Some(variable: IVariable)) =>
+          safeCdtCall(variable.getType).map((parameter, shortName(declarator), _))
+        case (_, Some(variable: IVariable)) =>
+          safeCdtCall(variable.getType).map((declarator, shortName(declarator), _))
+        case _ => None
+      }
+      for {
+        (node, variableName, tpe) <- declared
+        baseType                  <- safeCdtCall(base(tpe))
+        (name, place) <- names.iterator.flatMap(name => name.placeFor(baseType).map((name.name, _))).nextOption()
+      } {
+        accumulator.registerTypeUseAt(
+          FullNameUniquenessPass.TypeUseAt(file, line(node), column(node), variableName, name),
+          place
+        )
+      }
+    }
+    val visitor = new ASTVisitor() {
+      shouldVisitDeclarators = true
+      override def visit(declarator: IASTDeclarator): Int = {
+        if (fileName(declarator) == file) register(declarator)
+        ASTVisitor.PROCESS_CONTINUE
+      }
+    }
+    cdtAst.accept(visitor)
   }
 
   /** The declarations that an alias of the type a type specifier names may name, as CDT resolves it: the struct, union,

@@ -471,6 +471,200 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
         .moreCode("void unseen(Value v) { }", "c.c")
       cpg.method.nameExact("unseen").parameter.typeFullName.l shouldBe List("Value")
     }
+
+    "type each use of a name that is both a struct tag and an unrelated typedef with the declaration it names" in {
+      val cpg = code(
+        """
+          |typedef long value;
+          |struct value { int *p; };
+          |struct holder { struct value tagged; value plain; };
+          |void takeTag(struct value v) { struct value w = v; }
+          |void takeTypedef(value v) { value w = v; }
+          |""".stripMargin,
+        "a.c"
+      )
+      val List(tagType)     = cpg.method.nameExact("takeTag").parameter.typeFullName.l
+      val List(typedefType) = cpg.method.nameExact("takeTypedef").parameter.typeFullName.l
+      cpg.typeDecl.fullNameExact(tagType).member.name.l shouldBe List("p")
+      cpg.typeDecl.fullNameExact(typedefType).aliasTypeFullName.l shouldBe List("long")
+      cpg.method.nameExact("takeTag").local.typeFullName.l shouldBe List(tagType)
+      cpg.method.nameExact("takeTypedef").local.typeFullName.l shouldBe List(typedefType)
+      cpg.method.nameExact("takeTag").ast.isIdentifier.typeFullName.distinct.l shouldBe List(tagType)
+      cpg.method.nameExact("takeTypedef").ast.isIdentifier.typeFullName.distinct.l shouldBe List(typedefType)
+      cpg.typeDecl.nameExact("holder").member.map(member => (member.name, member.typeFullName)).sorted.l shouldBe List(
+        ("plain", typedefType),
+        ("tagged", tagType)
+      )
+    }
+
+    "type a use of a struct tag with the declaration in reach when its file only declares the struct" in {
+      val cpg = code("struct S { int *p; };\nvoid first(struct S s) { }", "a.c")
+        .moreCode("struct S;", "s.h")
+        .moreCode(
+          """
+            |#include "s.h"
+            |void second(struct S *s) { }
+            |""".stripMargin,
+          "b.c"
+        )
+      val List(firstType)  = cpg.method.nameExact("first").parameter.typeFullName.l
+      val List(secondType) = cpg.method.nameExact("second").parameter.typeFullName.l
+      cpg.typeDecl.fullNameExact(firstType).filename.l shouldBe List("a.c")
+      cpg.typeDecl.fullNameExact(firstType).member.name.l shouldBe List("p")
+      secondType should endWith("*")
+      cpg.typeDecl.fullNameExact(secondType.stripSuffix("*")).filename.l shouldBe List("s.h")
+      cpg.typeDecl.fullNameExact(secondType.stripSuffix("*")).member shouldBe empty
+    }
+
+    "type a use of a C++ nested class named like an unnamed member with the class its own file defines" in {
+      val cpg = code(
+        "struct O { struct in { int a; }; struct { int b; } in; };\nvoid fa(struct O::in x) { }\n",
+        "a.cpp"
+      )
+        .moreCode("struct O { struct in { int *p; }; struct { int b; } in; };\nvoid fb(struct O::in x) { }\n", "b.cpp")
+      val List(ta) = cpg.method.nameExact("fa").parameter.typeFullName.l
+      val List(tb) = cpg.method.nameExact("fb").parameter.typeFullName.l
+      cpg.typeDecl.fullNameExact(ta).member.name.l shouldBe List("a")
+      cpg.typeDecl.fullNameExact(tb).member.name.l shouldBe List("p")
+    }
+
+    "type each use of a qualified C++ name with the declaration its own file sees" in {
+      val cpg = code(
+        """
+          |namespace ns { struct S { int x; }; typedef int T; }
+          |struct Outer { struct Inner { int y; }; };
+          |void first(ns::S s, ns::T t, Outer::Inner i) { }
+          |""".stripMargin,
+        "a.cpp"
+      ).moreCode(
+        """
+          |namespace ns { struct S { int *x; }; typedef int *T; }
+          |struct Outer { struct Inner { int *y; }; };
+          |void second(ns::S s, ns::T t, Outer::Inner i) { }
+          |""".stripMargin,
+        "b.cpp"
+      )
+      cpg.method.nameExact("first").parameter.typeFullName.l shouldBe List("ns.S", "ns.T", "Outer.Inner")
+      cpg.method.nameExact("second").parameter.typeFullName.l shouldBe List(
+        "ns.S<duplicate>0",
+        "ns.T<duplicate>0",
+        "Outer.Inner<duplicate>0"
+      )
+      cpg.typeDecl.fullNameExact("ns.S<duplicate>0").member.typeFullName.l shouldBe List("int*")
+      cpg.typeDecl.fullNameExact("ns.T<duplicate>0").aliasTypeFullName.l shouldBe List("int*")
+      cpg.typeDecl.fullNameExact("Outer.Inner<duplicate>0").member.typeFullName.l shouldBe List("int*")
+    }
+
+    "type the parameters of a function that is only declared with the declaration its file sees" in {
+      val cpg = code("typedef int Value;\nvoid first(Value v) { }", "a.c")
+        .moreCode("typedef int *Value;\nValue onlyDeclared(Value v);\nvoid caller() { onlyDeclared(0); }", "b.c")
+      cpg.method.nameExact("onlyDeclared").parameter.typeFullName.l shouldBe List("Value<duplicate>0")
+      cpg.method.nameExact("onlyDeclared").methodReturn.typeFullName.l shouldBe List("int*")
+    }
+
+    "type each use of a typedef declared in a function body with that typedef" in {
+      val cpg = code(
+        """
+          |typedef int T;
+          |void caller(int k) {
+          |  typedef int *T;
+          |  T v = &k;
+          |  void inner(T t) { }
+          |  inner(v);
+          |}
+          |void other(T t) { }
+          |""".stripMargin,
+        "a.c"
+      )
+      cpg.typeDecl.nameExact("T").map(typeDecl => (typeDecl.fullName, typeDecl.aliasTypeFullName)).sorted.l shouldBe
+        List(("T", Some("int")), ("T<duplicate>0", Some("int*")))
+      cpg.method.nameExact("inner").parameter.typeFullName.l shouldBe List("T<duplicate>0")
+      cpg.method.nameExact("caller").local.nameExact("v").typeFullName.l shouldBe List("T<duplicate>0")
+      cpg.method.nameExact("other").parameter.typeFullName.l shouldBe List("T")
+    }
+
+    "type each use of a struct declared in a function body with that struct" in {
+      val cpg = code(
+        """
+          |struct L { int x; };
+          |void caller(int k) {
+          |  struct L { int *p; };
+          |  void inner(struct L l) { *l.p = 1; }
+          |  struct L v = { &k };
+          |  inner(v);
+          |}
+          |void other(struct L l) { }
+          |""".stripMargin,
+        "a.c"
+      )
+      cpg.method.nameExact("inner").parameter.typeFullName.l shouldBe List("caller.L")
+      cpg.typeDecl.fullNameExact("caller.L").member.name.l shouldBe List("p")
+      cpg.method.nameExact("caller").local.nameExact("v").typeFullName.l shouldBe List("caller.L")
+      cpg.method.nameExact("other").parameter.typeFullName.l shouldBe List("L")
+    }
+
+    "keep a typedef in a function body of a struct the body declares on that struct" in {
+      val cpg = code(
+        """
+          |struct L { int x; };
+          |void caller(int k) {
+          |  struct L { int *p; };
+          |  typedef struct L LT;
+          |  typedef struct L LA[1];
+          |  struct M { LA a; };
+          |  void inner(LT l) { *l.p = 1; }
+          |  LT v = { &k };
+          |  inner(v);
+          |}
+          |""".stripMargin,
+        "a.c"
+      )
+      cpg.typeDecl.nameExact("LT").aliasTypeFullName.l shouldBe List("caller.L")
+      cpg.typeDecl.nameExact("LA").aliasTypeFullName.l shouldBe List("caller.L[1]")
+      cpg.typeDecl.fullNameExact("caller.L").member.name.l shouldBe List("p")
+    }
+
+    "type the access to an enumerator of each file's unnamed enum with that file's enum" in {
+      val cpg = code("enum { A1, B1 };\nint fa() { return B1; }\n", "a.c")
+        .moreCode("enum { A2, B2 };\nint fb() { return B2; }\n", "b.c")
+        .moreCode("enum { A3, B3 };\nint fc() { return B3; }\n", "c.c")
+      val enums = cpg.typeDecl.nameExact("<enum>0").map(typeDecl => typeDecl.filename -> typeDecl.fullName).toMap
+      enums.size shouldBe 3
+      List("fa" -> "a.c", "fb" -> "b.c", "fc" -> "c.c").foreach { case (method, file) =>
+        cpg.method.nameExact(method).ast.isTypeRef.typeFullName.l shouldBe List(enums(file))
+        cpg.fieldAccess.where(_.method.nameExact(method)).referencedMember.typeDecl.filename.l shouldBe List(file)
+      }
+    }
+
+    "type each use of a C++ local class with that class" in {
+      val cpg = code(
+        """
+          |struct L { int x; };
+          |void caller(int k) {
+          |  struct L { int *p; };
+          |  struct H { static void f(L l) { } };
+          |  L v{&k};
+          |  H::f(v);
+          |}
+          |void other(L l) { }
+          |""".stripMargin,
+        "a.cpp"
+      )
+      val List(local) = cpg.method.nameExact("f").parameter.nameExact("l").typeFullName.l
+      cpg.typeDecl.fullNameExact(local).member.name.l shouldBe List("p")
+      cpg.method.nameExact("caller").local.nameExact("v").typeFullName.l shouldBe List(local)
+      val List(outer) = cpg.method.nameExact("other").parameter.typeFullName.l
+      cpg.typeDecl.fullNameExact(outer).member.name.l shouldBe List("x")
+    }
+
+    "type each use of a C++ using alias with the alias its own file sees" in {
+      val cpg = code("using V = int;\nstruct S { int x; };\nusing B = S;\nvoid fa(V p, B b) {}\n", "a.cpp")
+        .moreCode("using V = int*;\nstruct S { int *q; };\nusing B = S;\nvoid fb(V p, B b) {}\n", "b.cpp")
+      cpg.method.nameExact("fa").parameter.typeFullName.l shouldBe List("V", "B")
+      cpg.method.nameExact("fb").parameter.typeFullName.l shouldBe List("V<duplicate>0", "B<duplicate>0")
+      cpg.typeDecl.fullNameExact("V<duplicate>0").aliasTypeFullName.l shouldBe List("int*")
+      cpg.typeDecl.fullNameExact("B<duplicate>0").aliasTypeFullName.l shouldBe List("S<duplicate>0")
+    }
   }
 
 }

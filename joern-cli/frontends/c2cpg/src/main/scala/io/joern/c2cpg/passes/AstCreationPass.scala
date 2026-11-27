@@ -40,8 +40,14 @@ object AstCreationPass {
     private[c2cpg] val aliasTargets: mutable.LinkedHashMap[FullNameUniquenessPass.TypeDeclPlace, List[
       FullNameUniquenessPass.AliasTarget
     ]] = mutable.LinkedHashMap.empty,
-    private[c2cpg] val typeUses: mutable.LinkedHashMap[FullNameUniquenessPass.TypeUse, FullNameUniquenessPass.TypePlace] =
-      mutable.LinkedHashMap.empty
+    private[c2cpg] val typeUses: mutable.LinkedHashMap[
+      FullNameUniquenessPass.TypeUse,
+      FullNameUniquenessPass.TypePlace
+    ] = mutable.LinkedHashMap.empty,
+    private[c2cpg] val typeUsesAt: mutable.LinkedHashMap[
+      FullNameUniquenessPass.TypeUseAt,
+      FullNameUniquenessPass.TypePlace
+    ] = mutable.LinkedHashMap.empty
   ) {
 
     /** Each method's full name, with the signature of an overridden method it is bound under besides its own. */
@@ -70,8 +76,18 @@ object AstCreationPass {
       aliasTargets.getOrElseUpdate(typeDecl, targets)
     }
 
-    private[c2cpg] def registerTypeUse(use: FullNameUniquenessPass.TypeUse, place: FullNameUniquenessPass.TypePlace): Unit = {
+    private[c2cpg] def registerTypeUse(
+      use: FullNameUniquenessPass.TypeUse,
+      place: FullNameUniquenessPass.TypePlace
+    ): Unit = {
       typeUses.getOrElseUpdate(use, place)
+    }
+
+    private[c2cpg] def registerTypeUseAt(
+      use: FullNameUniquenessPass.TypeUseAt,
+      place: FullNameUniquenessPass.TypePlace
+    ): Unit = {
+      typeUsesAt.getOrElseUpdate(use, place)
     }
 
     /** Updates the parser language information for a header file.
@@ -105,6 +121,7 @@ object AstCreationPass {
       other.headerIncludes.foreach { case (path, lang) => updateHeaderFileParserLanguage(path, lang) }
       other.aliasTargets.foreach { case (typeDecl, target) => aliasTargets.getOrElseUpdate(typeDecl, target) }
       other.typeUses.foreach { case (use, place) => typeUses.getOrElseUpdate(use, place) }
+      other.typeUsesAt.foreach { case (use, place) => typeUsesAt.getOrElseUpdate(use, place) }
     }
   }
 
@@ -152,6 +169,9 @@ class AstCreationPass(
 
   private[c2cpg] def typeUses(): Map[FullNameUniquenessPass.TypeUse, FullNameUniquenessPass.TypePlace] =
     _finalAccumulator.typeUses.toMap
+
+  private[c2cpg] def typeUsesAt(): Map[FullNameUniquenessPass.TypeUseAt, FullNameUniquenessPass.TypePlace] =
+    _finalAccumulator.typeUsesAt.toMap
 
   override def createAccumulator(): Accumulator = Accumulator()
 

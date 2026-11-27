@@ -52,6 +52,13 @@ class AstCreator(
   /** The type names this file's nodes are typed with, in the order they were first registered. */
   protected val typeNamesUsed: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty
 
+  /** The names this file gives the unnamed structs, unions and classes of members (`O.m0` for `struct { ... } m0;` in
+    * `O`), and the full names of the structs, unions and classes it names: a name that is only the former is not looked
+    * up as a type name.
+    */
+  protected val unnamedMemberTypeNames: mutable.HashSet[String] = mutable.HashSet.empty
+  protected val namedTypeFullNames: mutable.HashSet[String]     = mutable.HashSet.empty
+
   def createAst(): DiffGraphBuilder = {
     val fileContent = if (!config.disableFileContent) Option(cdtAst.getRawSignature) else None
     val fileNode    = NewFile().name(fileName(cdtAst)).order(0)

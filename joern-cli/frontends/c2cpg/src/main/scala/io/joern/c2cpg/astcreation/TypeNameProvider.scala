@@ -1218,6 +1218,10 @@ trait TypeNameProvider { this: AstCreator =>
           case name if name.isEmpty                            => fullName_
           case other                                           => other
         }
+        if (shortName(s).nonEmpty) namedTypeFullNames.add(fullName_)
+        else if (fullName_.contains(".") && s.getStorageClass != IASTDeclSpecifier.sc_typedef) {
+          unnamedMemberTypeNames.add(fullName_)
+        }
         TypeFullNameInfo(name_, fullName_)
     }
   }
