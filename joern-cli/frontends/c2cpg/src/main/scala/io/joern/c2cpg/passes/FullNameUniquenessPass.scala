@@ -62,8 +62,12 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
           dstGraph.setNodeProperty(binding, PropertyNames.Name, s"${binding.name}$suffix")
           dstGraph.setNodeProperty(binding, PropertyNames.MethodFullName, newFullName)
         }
-        // fixup calls to static methods in the same compilation unit via the naive namespace-by-filename approach
-        if (method.isStatic.nonEmpty) {
+        // fixup calls to static methods in the same compilation unit via the naive namespace-by-filename approach.
+        // A C++ function defined in the call's own file is the one it calls too: one in an unnamed namespace, or
+        // taking a type of one, is that file's own and has no STATIC modifier, and any other is the only definition
+        // its program has. (A declaration gets a METHOD only where no definition has its full name, so methods that
+        // share one are definitions.)
+        if (method.isStatic.nonEmpty || !isCFunction) {
           val callCandidates = callsAffected.filter(_.file.exists(_.name == method.filename))
           callCandidates.foreach { call =>
             dstGraph.setNodeProperty(call, PropertyNames.Name, s"${call.name}$suffix")

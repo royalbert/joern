@@ -705,6 +705,34 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Functions of one name in two files' unnamed namespaces, or taking a type of one" should {
+    val cpg = code(
+      """
+        |namespace { struct P { int a; }; int helper(unsigned long x) { return 1; } }
+        |void q(P p) {}
+        |int ga(unsigned long v) { q(P()); return helper(v); }
+        |""".stripMargin,
+      "a.cpp"
+    ).moreCode(
+      """
+        |namespace { struct P { long b; }; int helper(unsigned long x) { return 2; } }
+        |void q(P p) {}
+        |int gb(unsigned long v) { q(P()); return helper(v); }
+        |""".stripMargin,
+      "b.cpp"
+    )
+
+    "link each file's calls to its own file's functions" in {
+      // the second file's calls take its functions' full names (`<anonymous>.helper<duplicate>0`)
+      cpg.call.name("helper.*", "q.*").l.map(call => call.file.name.head -> call.callee.filename.l) shouldBe List(
+        "a.cpp" -> List("a.cpp"),
+        "a.cpp" -> List("a.cpp"),
+        "b.cpp" -> List("b.cpp"),
+        "b.cpp" -> List("b.cpp")
+      )
+    }
+  }
+
   "Function templates that differ only in their template head, or in a return that depends on an expression" should {
     val cpg = code("""
         |template <bool B, typename T = void> struct enable_if {};
