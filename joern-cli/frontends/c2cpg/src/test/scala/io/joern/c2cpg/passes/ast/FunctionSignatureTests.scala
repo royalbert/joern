@@ -1,6 +1,7 @@
 package io.joern.c2cpg.passes.ast
 
 import io.joern.c2cpg.parser.FileDefaults
+import io.joern.c2cpg.Config
 import io.joern.c2cpg.testfixtures.C2CpgSuite
 import io.shiftleft.semanticcpg.language.*
 
@@ -92,13 +93,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be three methods, and each call links to the template it instantiates" in {
       cpg.method.nameExact("g").fullName.sorted.l shouldBe List(
-        "g:void(@T0,Box<@T0*>)",
-        "g:void(@T0,Box<@T0>)",
-        "g:void(@T0,Box<@T1>)"
+        "g:void(@T0,Box<@T0*>)<template<typename>>",
+        "g:void(@T0,Box<@T0>)<template<typename>>",
+        "g:void(@T0,Box<@T1>)<template<typename,typename>>"
       )
       cpg.call.nameExact("g").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
-        "g(1, x)" -> List("g:void(@T0,Box<@T0>)"),
-        "g(1, y)" -> List("g:void(@T0,Box<@T1>)")
+        "g(1, x)" -> List("g:void(@T0,Box<@T0>)<template<typename>>"),
+        "g(1, y)" -> List("g:void(@T0,Box<@T1>)<template<typename,typename>>")
       )
     }
   }
@@ -419,13 +420,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         .l
         .map(call => call.methodFullName -> call.callee.isExternal.l) shouldBe
         List(
-          "Box.put:void(const T&)"            -> List(false),
-          "Box.take:int(const Data<T>&)"      -> List(false),
-          "It.It:void(const Tlv*,const Tlv*)" -> List(false),
-          "It.It:void(const Tlv*,const Tlv*)" -> List(false),
-          "Url.Url:void(const char*)"         -> List(false),
-          "Copy.from:int(const Buf<N>&)"      -> List(false),
-          "Box.take2:int(Box<@T0>&)"          -> List(false)
+          "Box.put:void(const T&)"                       -> List(false),
+          "Box.take:int(const Data<T>&)"                 -> List(false),
+          "It.It:void(const Tlv*,const Tlv*)"            -> List(false),
+          "It.It:void(const Tlv*,const Tlv*)"            -> List(false),
+          "Url.Url:void(const char*)"                    -> List(false),
+          "Copy.from:int(const Buf<N>&)"                 -> List(false),
+          "Box.take2:int(Box<@T0>&)<template<typename>>" -> List(false)
         )
     }
   }
@@ -515,10 +516,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         |""".stripMargin)
 
     "be two methods, and each call links to its own" in {
-      cpg.method.nameExact("t").fullName.sorted.l shouldBe List("t:int(@T0)", "t:int(@T0...)")
+      cpg.method.nameExact("t").fullName.sorted.l shouldBe List(
+        "t:int(@T0)<template<typename>>",
+        "t:int(@T0...)<template<typename...>>"
+      )
       cpg.call.nameExact("t").l.map(call => call.code -> call.callee.fullName.l).sortBy(_._1) shouldBe List(
-        "t(1)"    -> List("t:int(@T0)"),
-        "t(1, 2)" -> List("t:int(@T0...)")
+        "t(1)"    -> List("t:int(@T0)<template<typename>>"),
+        "t(1, 2)" -> List("t:int(@T0...)<template<typename...>>")
       )
     }
   }
@@ -629,7 +633,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be named with their template arguments, and each call links to its own" in {
       cpg.method.nameExact("is").fullName.sorted.l shouldBe List(
-        "C.is:bool()<const>",
+        "C.is:bool()<const><template<int>>",
         "C.is<0>:bool()<const>",
         "C.is<1>:bool()<const>"
       )
@@ -652,17 +656,17 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be named with their template arguments, and a call links to the specialization it calls" in {
       cpg.method.nameExact("k", "put").fullName.sorted.l shouldBe List(
-        "k:int()",
+        "k:int()<template<int>>",
         "k<0>:int()",
         "k<1>:int()",
-        "put:void(@T0)",
+        "put:void(@T0)<template<typename>>",
         "put<int>:void(int)"
       )
       cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
         "k<0>()"  -> List("k<0>:int()"),
         "k<1>()"  -> List("k<1>:int()"),
         "put(1)"  -> List("put<int>:void(int)"),
-        "put(1L)" -> List("put:void(@T0)")
+        "put(1L)" -> List("put:void(@T0)<template<typename>>")
       )
     }
   }
@@ -688,6 +692,105 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "b.f()" -> List("A.f:void()"),
         "c.f()" -> List("A<T*>.f:void()"),
         "d.f()" -> List("A<char>.f:void()")
+      )
+    }
+  }
+
+  "Function templates that differ only in their template head, or in a return that depends on an expression" should {
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename T> struct is_int { static const bool value = false; };
+        |template <> struct is_int<int> { static const bool value = true; };
+        |template <typename T, typename enable_if<is_int<T>::value, int>::type = 0> int h(T v) { return 1; }
+        |template <typename T, typename enable_if<!is_int<T>::value, int>::type = 0> int h(T v) { return 2; }
+        |template <typename T> auto sz(T t) -> decltype(t.size()) { return t.size(); }
+        |template <typename T> auto sz(T t) -> decltype(t.length()) { return t.length(); }
+        |template <typename T, int N, template <typename> class C, typename... R> void g(C<T> c, R... r) {}
+        |template <typename T> struct V { int size() { return 0; } };
+        |struct W { int length() { return 0; } };
+        |void use(V<int> v, W w) { h(1); h(1.0); sz(v); sz(w); g<int, 3>(v, 1, 2); }
+        |""".stripMargin)
+
+    "be different methods, and each call links to the template it instantiates" in {
+      cpg.method.nameExact("h", "sz", "g").fullName.sorted.l shouldBe List(
+        "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>",
+        "h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>",
+        "h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>",
+        "sz:decltype(t.length())(@T0)<template<typename>>",
+        "sz:decltype(t.size())(@T0)<template<typename>>"
+      )
+      cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "h(1)"               -> List("h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>"),
+        "h(1.0)"             -> List("h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>"),
+        "sz(v)"              -> List("sz:decltype(t.size())(@T0)<template<typename>>"),
+        "sz(w)"              -> List("sz:decltype(t.length())(@T0)<template<typename>>"),
+        "g<int, 3>(v, 1, 2)" -> List(
+          "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>"
+        )
+      )
+    }
+  }
+
+  "A call of a function template through a forwarding reference" should {
+    val cpg = code("template <typename T> void tr(T&& v) {}\nvoid use() { tr(1); }\n")
+
+    "be named as the template, with its template head, and link to it" in {
+      cpg.call.nameExact("tr").l.map(call => call.methodFullName -> call.callee.isExternal.l) shouldBe List(
+        "tr:void(@T0&&)<template<typename>>" -> List(false)
+      )
+    }
+  }
+
+  "Function templates that differ in a fold, a subscript, a new-expression, a pack size or a comma expression" should {
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename... T, typename enable_if<((sizeof(T) + ...) == 8), int>::type = 0> int fo(T... t) { return 1; }
+        |template <typename... T, typename enable_if<((sizeof(T) + ...) == 16), int>::type = 0> int fo(T... t) { return 2; }
+        |template <typename... T> auto lf(T... t) -> decltype((... + t)) { return (... + t); }
+        |template <typename... T> auto lf(T... t) -> decltype((t + ... + 0)) { return (t + ... + 0); }
+        |template <typename T> auto ix(T t) -> decltype(t[0]) { return t[0]; }
+        |template <typename T> auto ix(T t) -> decltype(t[1]) { return t[1]; }
+        |template <typename T> auto mk(T t) -> decltype(new T(t)) { return new T(t); }
+        |template <typename T> auto mk(T t) -> decltype(T{t}) { return T{t}; }
+        |template <typename... T> auto cnt(T... t) -> typename enable_if<(sizeof...(T) > 1), int>::type { return 0; }
+        |template <typename... T> auto cnt(T... t) -> typename enable_if<(sizeof...(T) > 2), int>::type { return 0; }
+        |template <typename T, typename U> auto ad(T t, U u) -> decltype(t + u, t) { return t; }
+        |template <typename T, typename U> auto ad(T t, U u) -> decltype(t - u, t) { return t; }
+        |""".stripMargin)
+
+    "be different methods" in {
+      cpg.method.nameExact("fo", "lf", "ix", "mk", "cnt", "ad").fullName.sorted.l shouldBe List(
+        "ad:decltype(((t+u),t))&(@T0,@T1)<template<typename,typename>>",
+        "ad:decltype(((t-u),t))&(@T0,@T1)<template<typename,typename>>",
+        "cnt:enable_if<((sizeof...(@T0)>1)),int>.type(@T0...)<template<typename...>>",
+        "cnt:enable_if<((sizeof...(@T0)>2)),int>.type(@T0...)<template<typename...>>",
+        "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==16)),int>.type>>",
+        "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==8)),int>.type>>",
+        "ix:decltype(t[0])(@T0)<template<typename>>",
+        "ix:decltype(t[1])(@T0)<template<typename>>",
+        "lf:decltype((...+t))(@T0...)<template<typename...>>",
+        "lf:decltype((t+...+0))(@T0...)<template<typename...>>",
+        "mk:decltype(@T0{t})(@T0)<template<typename>>",
+        "mk:decltype(new @T0(t))(@T0)<template<typename>>"
+      )
+    }
+  }
+
+  "Function templates that differ in a type trait, where the defines give GCC's trait keywords" should {
+    // CDT reads `__is_class` as a keyword only when `__GNUC__` selects a GCC version that has it.
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename T, typename enable_if<__is_class(T), int>::type = 0> int tr(T t) { return 1; }
+        |template <typename T, typename enable_if<__is_enum(T), int>::type = 0> int tr(T t) { return 2; }
+        |""".stripMargin).withConfig(Config().withDefines(Set("__GNUC__=13", "__GNUC_MINOR__=2")))
+
+    "be different methods" in {
+      cpg.method.nameExact("tr").fullName.sorted.l shouldBe List(
+        "tr:int(@T0)<template<typename,enable_if<__is_class(@T0),int>.type>>",
+        "tr:int(@T0)<template<typename,enable_if<__is_enum(@T0),int>.type>>"
       )
     }
   }
@@ -804,7 +907,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       .moreCode("template <typename U> int tw(U u) { return 1; }\ntemplate int tw<int>(int);\n", "b.cpp")
 
     "be one method, written with its template parameters by position, which the call links to" in {
-      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)")
+      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)<template<typename>>")
       cpg.call.nameExact("tw").callee.filename.l shouldBe List("b.cpp")
     }
   }
@@ -823,10 +926,10 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be two methods each, a function template's own parameter written apart from any name" in {
       cpg.method.nameExact("f", "g").isExternal(false).fullName.sorted.l shouldBe List(
-        "S.f:int(@T0,T0)",
-        "S.f:int(T0,@T0)",
-        "g:int(@T0,T0)",
-        "g:int(T0,@T0)"
+        "S.f:int(@T0,T0)<template<typename>>",
+        "S.f:int(T0,@T0)<template<typename>>",
+        "g:int(@T0,T0)<template<typename>>",
+        "g:int(T0,@T0)<template<typename>>"
       )
       cpg.call.nameExact("f").l.sortBy(_.code).map(_.callee.lineNumber.l) shouldBe List(List(3), List(4))
     }

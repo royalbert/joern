@@ -91,39 +91,36 @@ class FunctionDeclNodePassTests extends C2CpgSuite {
         "ANY",
         "Foo",
         "Foo*",
-        "Foo.fooA:int(int)",
+        "Foo.fooA:int(int)<template<typename>>",
         "int",
         "void"
       )
+      // the two fooA templates differ in their template heads, so they have different full names
+      val forward     = "Foo.fooA:int(int)<template<typename>>"
+      val implemented = "Foo.fooA:int(int)<template<typename,Kind>>"
+      val notDefined  = "Foo.fooC:int(int)<template<typename,Kind,Kind>>"
       cpg.typeDecl.nameExact("Foo").methodBinding.sortBy(_.methodFullName).l.map { b =>
         (b.methodFullName, b.name, b.signature)
       } shouldBe List(
-        ("Foo.fooA:int(int)", "fooA", "int(int)"),
-        ("Foo.fooA<duplicate>0:int(int)", "fooA<duplicate>0", "int(int)"),
-        ("Foo.fooC:int(int)", "fooC", "int(int)")
+        (implemented, "fooA", "int(int)<template<typename,Kind>>"),
+        (forward, "fooA", "int(int)<template<typename>>"),
+        (notDefined, "fooC", "int(int)<template<typename,Kind,Kind>>")
       )
-      val List(fooA) = cpg.method.fullNameExact("Foo.fooA:int(int)").l
+      val List(fooA) = cpg.method.fullNameExact(forward).l
       fooA.file.name.l shouldBe List("main.cpp")
       fooA.code shouldBe "int Foo::fooA(int a) { return 0; }"
-      cpg.typeDecl.nameExact("Foo").methodBinding.methodFullNameExact("Foo.fooA:int(int)").boundMethod.l shouldBe List(
-        fooA
-      )
+      cpg.typeDecl.nameExact("Foo").methodBinding.methodFullNameExact(forward).boundMethod.l shouldBe List(fooA)
 
-      val List(fooADuplicate) = cpg.method.fullNameExact("Foo.fooA<duplicate>0:int(int)").l
-      fooADuplicate.file.name.l shouldBe List("main.hpp")
-      fooADuplicate.code shouldBe "int fooA(int a) { return 0; }"
-      cpg.typeDecl
-        .nameExact("Foo")
-        .methodBinding
-        .methodFullNameExact("Foo.fooA<duplicate>0:int(int)")
-        .boundMethod
-        .l shouldBe List(fooADuplicate)
+      val List(fooAImplemented) = cpg.method.fullNameExact(implemented).l
+      fooAImplemented.file.name.l shouldBe List("main.hpp")
+      fooAImplemented.code shouldBe "int fooA(int a) { return 0; }"
+      cpg.typeDecl.nameExact("Foo").methodBinding.methodFullNameExact(implemented).boundMethod.l shouldBe List(
+        fooAImplemented
+      )
 
       val List(fooC) = cpg.method.nameExact("fooC").l
-      fooC.fullName shouldBe "Foo.fooC:int(int)"
-      cpg.typeDecl.nameExact("Foo").methodBinding.methodFullNameExact("Foo.fooC:int(int)").boundMethod.l shouldBe List(
-        fooC
-      )
+      fooC.fullName shouldBe notDefined
+      cpg.typeDecl.nameExact("Foo").methodBinding.methodFullNameExact(notDefined).boundMethod.l shouldBe List(fooC)
     }
   }
 

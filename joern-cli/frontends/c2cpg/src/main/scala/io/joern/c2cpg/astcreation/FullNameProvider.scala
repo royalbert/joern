@@ -257,7 +257,8 @@ trait FullNameProvider { this: AstCreator =>
   protected def signature(returnType: String, methodLike: MethodLike): String = {
     val qualifiers = qualifierSuffix(methodLike)
     val returnPart = signatureReturnType(methodLike).getOrElse(returnType)
-    StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$qualifiers")
+    val head       = functionBinding(methodLike).map(templateHeadSuffix).getOrElse("")
+    StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$qualifiers$head")
   }
 
   /** The binding of the function a method-like declares or defines; `None` for a lambda. */

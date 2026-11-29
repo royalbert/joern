@@ -50,13 +50,14 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
         "main.cpp"
       )
       cpg.method.fullName.size shouldBe cpg.method.fullName.toSet.size
+      // the two templates differ in their template heads, so they have different full names
       cpg.method.nameNot(NamespaceTraversal.globalNamespaceName).fullName.sorted.l shouldBe List(
-        "Foo.foo:bool(@T0)",
-        "Foo.foo<duplicate>0:bool(@T0)"
+        "Foo.foo:bool(@T0)<template<typename,Kind>>",
+        "Foo.foo:bool(@T0)<template<typename>>"
       )
       cpg.binding.l.map(b => (b.methodFullName, b.name, b.signature)) shouldBe List(
-        ("Foo.foo:bool(@T0)", "foo", "bool(@T0)"),
-        ("Foo.foo<duplicate>0:bool(@T0)", "foo<duplicate>0", "bool(@T0)")
+        ("Foo.foo:bool(@T0)<template<typename,Kind>>", "foo", "bool(@T0)<template<typename,Kind>>"),
+        ("Foo.foo:bool(@T0)<template<typename>>", "foo", "bool(@T0)<template<typename>>")
       )
     }
 
