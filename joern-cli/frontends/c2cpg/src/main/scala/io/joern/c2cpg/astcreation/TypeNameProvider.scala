@@ -209,7 +209,10 @@ trait TypeNameProvider { this: AstCreator =>
   protected def templateCallSignature(template: ICPPFunctionTemplate, tpe: IFunctionType): String = {
     val returnType =
       if (hasDeducedReturnType(template)) cleanType(safeGetType(tpe.getReturnType))
-      else safeCdtCall(template.getType.getReturnType).map(signatureType).getOrElse(Defines.Any)
+      else
+        safeCdtCall(template.getType.getReturnType)
+          .map(tpe => signatureTypeName(tpe).orElse(declaredReturnTypeOf(template)).getOrElse(signatureType(tpe)))
+          .getOrElse(Defines.Any)
     val parameterTypes =
       safeCdtCall(template.getType.getParameterTypes.toSeq).getOrElse(Seq.empty).map(signatureType)
     val variadicString = variadicStringForFunction(tpe)
@@ -267,6 +270,24 @@ trait TypeNameProvider { this: AstCreator =>
 
   private def signatureType(tpe: IType): String = signatureTypeName(tpe).getOrElse(cleanType(safeGetType(tpe)))
 
+  /** Whether a type, or a part of it, is one CDT could not resolve (an unknown name). */
+  protected def isUnresolvedType(tpe: IType): Boolean = {
+    def unresolved(part: IType, depth: Int): Boolean = depth < 16 && (part match {
+      case _: ISemanticProblem            => true
+      case typedef: ITypedef              => unresolved(typedef.getType, depth + 1)
+      case qualified: IQualifierType      => unresolved(qualified.getType, depth + 1)
+      case pointer: IPointerType          => unresolved(pointer.getType, depth + 1)
+      case reference: ICPPReferenceType   => unresolved(reference.getType, depth + 1)
+      case array: IArrayType              => unresolved(array.getType, depth + 1)
+      case instance: ICPPTemplateInstance =>
+        safeCdtCall(instance.getTemplateArguments.toSeq)
+          .getOrElse(Seq.empty)
+          .exists(argument => argument.isTypeValue && unresolved(argument.getTypeValue, depth + 1))
+      case _ => false
+    })
+    safeCdtCall(unresolved(tpe, 0)).getOrElse(false)
+  }
+
   /** A type as a function's signature, and so a C++ function's full name, writes it, so that two functions get two
     * names and one function one: each typedef replaced by the type it names, template arguments and the qualifiers
     * below the top level kept (`f(const void*)` and `f(void*)`, `f(Box<int>*)` and `f(Box<float>*)` are different
@@ -282,7 +303,7 @@ trait TypeNameProvider { this: AstCreator =>
     * as the text tells, with the parameter's own cv-qualifiers left out. `None` where the text names no type.
     */
   protected def declaredSignatureTypeName(text: String): Option[String] = {
-    val words      = compactTypeText(BasicTypeNames.normalize(text)).split(' ').toSeq
+    val words      = compactTypeText(BasicTypeNames.normalize(withoutDefaultArgument(text))).split(' ').toSeq
     val typeText   = joinedTypeParts(words.filterNot(ElaboratedKeywords.contains))
     val withoutOwn =
       if (!typeText.exists("*&([".contains(_))) {
@@ -298,6 +319,21 @@ trait TypeNameProvider { this: AstCreator =>
   }
 
   private val ElaboratedKeywords = Set("struct", "class", "union", "enum", "typename")
+
+  /** A parameter's text without its default argument (`std::string_view b = ""`), which is no part of its type. */
+  private def withoutDefaultArgument(text: String): String = {
+    val nesting = text.scanLeft(0) { (depth, char) =>
+      char match {
+        case '<' | '(' | '[' | '{' => depth + 1
+        case '>' | ')' | ']' | '}' => depth - 1
+        case _                     => depth
+      }
+    }
+    text.indices
+      .find(index => text(index) == '=' && nesting(index) == 0 && !text.lift(index + 1).contains('='))
+      .map(index => text.substring(0, index).trim)
+      .getOrElse(text)
+  }
 
   /** The template arguments of a class or function specialization as a signature writes them, e.g. `<int,3>`. */
   protected def signatureTemplateArguments(instance: ICPPTemplateInstance): Option[String] =

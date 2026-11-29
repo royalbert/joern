@@ -82,6 +82,15 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "A function declared with a default argument for a parameter type the file cannot resolve" should {
+    val cpg = code("void f(Unknown x, const Unknown& y = Unknown());\nvoid use(Unknown u) { f(u); }\n", "a.cpp")
+      .moreCode("void f(Unknown x, const Unknown& y) {}\n", "b.cpp")
+
+    "be one method, named without the default argument" in {
+      cpg.method.nameExact("f").isExternal(false).fullName.l shouldBe List("f:void(Unknown,const Unknown&)")
+    }
+  }
+
   "Function templates that differ in a dependent instance" should {
     val cpg = code("""
         |template <typename T> struct Box { T v; };
@@ -999,6 +1008,86 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     "reach the override" in {
       cpg.call.nameExact("v").callee.fullName.sorted.l shouldBe List("Box.v:int(T)", "D.v:int(int)")
       cpg.call.nameExact("w").callee.fullName.sorted.l should contain("D.w:int(int)<const>")
+    }
+  }
+
+  "A function CDT gives no binding, and a return type CDT cannot resolve" should {
+    val cpg = code(
+      """
+        |namespace n {
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |struct S {
+        |  template <typename T, typename enable_if<__is_class(T), int>::type = 0> int tr(T v) { return 1; }
+        |  template <typename T, typename enable_if<__is_enum(T), int>::type = 0> int tr(T v) { return 2; }
+        |};
+        |}
+        |struct R { Unknown sendMsg(int x); std::vector<Unknown> list(); };
+        |""".stripMargin,
+      "h.hpp"
+    ).moreCode(
+      "#include \"h.hpp\"\nUnknown R::sendMsg(int x) { return 0; }\nstd::vector<Unknown> R::list() { return {}; }\n",
+      "a.cpp"
+    ).moreCode("#include \"h.hpp\"\nint use(R& r) { r.sendMsg(1); r.list(); return 0; }\n", "b.cpp")
+
+    "be named in its class with its template head as written, so that two templates keep two names" in {
+      // CDT reads the second template as a redefinition of the first, as it parses no trait keyword without `__GNUC__`
+      cpg.method.nameExact("tr").fullName.sorted.l shouldBe List(
+        "n.S.tr:int(@T0)<template<typename,enable_if<__is_class(T),int>.type>>",
+        "n.S.tr:int(T)<template<typename,enable_if<__is_enum(T),int>.type>>"
+      )
+    }
+
+    "be named with an unresolved return in its declaration and its definition alike, and the calls link to the definition" in {
+      cpg.method.nameExact("sendMsg", "list").isExternal(false).fullName.sorted.l shouldBe List(
+        "R.list:ANY()",
+        "R.sendMsg:ANY(int)"
+      )
+      cpg.call.nameExact("sendMsg", "list").callee.filename.l shouldBe List("a.cpp", "a.cpp")
+    }
+  }
+
+  "A virtual call of a member that its class defines outside its declaration" should {
+    val cpg = code(
+      "struct B { virtual int f(); };\nstruct D : B { int f() override; };\nstruct E : D { int f() override; };\n",
+      "h.hpp"
+    ).moreCode("#include \"h.hpp\"\nint D::f() { return 1; }\nint E::f() { return 2; }\n", "a.cpp")
+      .moreCode("#include \"h.hpp\"\nint use(D* d) { return d->f(); }\n", "b.cpp")
+
+    "link to that definition and to its overrides" in {
+      val callees = cpg.call.nameExact("f").callee.l.map(method => s"${method.fullName}@${method.filename}")
+      callees should contain allElementsOf List("D.f:int()@a.cpp", "E.f:int()@a.cpp")
+    }
+  }
+
+  "Explicit specializations of a function template whose arguments the file cannot resolve" should {
+    val cpg = code("""
+        |template <typename T> void field(const T* m);
+        |template <> void field<Unknown>(const Unknown* m) {}
+        |template <> void field<Other>(const Other* m) {}
+        |""".stripMargin)
+
+    "keep their arguments as written" in {
+      cpg.method.nameExact("field").isExternal(false).fullName.sorted.l shouldBe List(
+        "field:void(const @T0*)<template<typename>>",
+        "field<Other>:void(const Other*)",
+        "field<Unknown>:void(const Unknown*)"
+      )
+    }
+  }
+
+  "Function templates that differ only in a return CDT cannot write" should {
+    val cpg = code("""
+        |template <typename T> typename std::enable_if<std::is_same<T, int>::value, int>::type pick(T t) { return 1; }
+        |template <typename T> typename std::enable_if<std::is_same<T, long>::value, int>::type pick(T t) { return 2; }
+        |""".stripMargin)
+
+    "be two methods, each return written as declared" in {
+      // the second is a redefinition to CDT, which cannot tell the two returns apart
+      cpg.method.nameExact("pick").fullName.sorted.l shouldBe List(
+        "pick:std.enable_if<std.is_same<T,int>.value,int>.type(@T0)<template<typename>>",
+        "pick:std.enable_if<std.is_same<T,long>.value,int>.type(T)<template<typename>>"
+      )
     }
   }
 
