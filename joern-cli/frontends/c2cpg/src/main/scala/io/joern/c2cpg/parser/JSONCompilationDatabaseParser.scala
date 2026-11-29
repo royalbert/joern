@@ -117,6 +117,12 @@ object JSONCompilationDatabaseParser {
     /** The directories of `-I` (`-I dir` and `-Idir`), in order, as absolute paths. */
     def includes(): mutable.LinkedHashSet[String] = directoriesOf("-I")
 
+    /** The directories of `-isystem`, searched after the `-I` directories, in order, as absolute paths. */
+    def systemIncludes(): mutable.LinkedHashSet[String] = directoriesOf("-isystem")
+
+    /** The directories of `-iquote`, searched for `#include "..."` only, in order, as absolute paths. */
+    def quoteIncludes(): mutable.LinkedHashSet[String] = directoriesOf("-iquote")
+
     /** A relative directory is relative to the entry's `directory`, the working directory of the compilation. */
     private def directoriesOf(flag: String): mutable.LinkedHashSet[String] = {
       val dirs = mutable.LinkedHashSet.empty[String]

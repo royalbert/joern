@@ -216,6 +216,48 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
     }
   }
 
+  "Include directories from a compilation database" should {
+    "be searched as their flags say, `-iquote` for quoted includes only" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        // The headers lie outside the input path, so only the include directories can find them.
+        val headers = Map(
+          "inc/a.h"         -> "#define VA 1\n",
+          "sys/b.h"         -> "#define VB 2\n",
+          "quote/q.h"       -> "#define VQ 3\n",
+          "quote/q_angle.h" -> "#define VQA 4\n"
+        )
+        headers.foreach { case (rel, text) =>
+          val path = dir / rel
+          path.createWithParentsIfNotExists(createParents = true)
+          Files.writeString(path, text)
+        }
+        val src = dir / "src" / "main.c"
+        src.createWithParentsIfNotExists(createParents = true)
+        Files.writeString(
+          src,
+          """#include <a.h>
+            |#include <b.h>
+            |#include "q.h"
+            |#include <q_angle.h>
+            |int main(void) { return VA + VB + VQ + VQA; }
+            |""".stripMargin
+        )
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}",
+             |    "arguments": ["cc", "-I", "inc", "-isystem", "sys", "-iquote", "quote", "-c", "src/main.c"],
+             |    "file": "src/main.c" } ]""".stripMargin.replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath((dir / "src").toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        // A macro the preprocessor expanded is a call; one it never saw stays an identifier.
+        cpg.call.name("V.*").name.sorted.l shouldBe List("VA", "VB", "VQ")
+        cpg.identifier.nameExact("VQA").size shouldBe 1
+      }
+    }
+  }
+
   "Using a simple compile_commands.json" should {
     "respect the files listed" in {
       newProjectUnderTest { projectUnderTest =>
