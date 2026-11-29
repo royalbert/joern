@@ -439,8 +439,8 @@ trait FullNameProvider { this: AstCreator =>
     }
     def bindingName(binding: IBinding): Option[String] = binding match {
       case classType: ICPPClassType =>
-        specializationName(classType).orElse(Some(classType.getQualifiedName.toSeq.filter(_.nonEmpty).mkString(".")))
-      case named: ICPPBinding => Some(named.getQualifiedName.toSeq.filter(_.nonEmpty).mkString("."))
+        specializationName(classType).orElse(Some(qualifiedNameSegments(classType).mkString(".")))
+      case named: ICPPBinding => Some(qualifiedNameSegments(named).mkString("."))
       case _                  => None
     }
     // a member explicitly specialized for one instance (`template <> void A<char>::f()`) is named by that instance
@@ -511,24 +511,85 @@ trait FullNameProvider { this: AstCreator =>
     * (`C.is<0>`), a member of an explicit or partial specialization of a class template (`A<int>.f`, `A<T*>.f`), and a
     * member explicitly specialized for one instance (`template <> void A<char>::f()` is `A<char>.f`).
     * `explicitSpecialization` tells that `function` is declared as an explicit specialization, which CDT does not
-    * always record on the binding.
+    * always record on the binding. A function of an unnamed namespace is named in it (`<anonymous>.helper`), and a
+    * member of a local class by the function the class is local to (`a().L.m`, as compilers write `a()::L::m`): each is
+    * another function than one of the same name elsewhere. A conversion function is named by the type it converts to,
+    * as a signature writes it, so that `operator ulong_t()` and `operator unsigned long()` are one name.
     */
   protected def functionQualifiedName(function: ICPPFunction, explicitSpecialization: Boolean = false): String = {
-    val templateName = stripTemplateTags(
-      replaceQualifiedNameSeparator(replaceOperator(function.getQualifiedName.mkString(".")))
+    val segments   = qualifiedNameSegments(function)
+    val conversion = Option.when(safeCdtCall(SemanticUtil.isConversionOperator(function)).contains(true))(())
+    val path       = stripTemplateTags(
+      replaceQualifiedNameSeparator(replaceOperator(conversion.fold(segments)(_ => segments.init).mkString(".")))
     )
+    val qualified             = (localScopePrefix(function).toSeq ++ Seq(path).filter(_.nonEmpty)).mkString(".")
+    val (ownerPart, namePart) = conversion match {
+      case Some(_) => (qualified, conversionName(function))
+      case None    =>
+        val separator = qualified.lastIndexOf('.')
+        (if (separator < 0) "" else qualified.substring(0, separator), qualified.substring(separator + 1))
+    }
     val arguments = function match {
       case instance: ICPPTemplateInstance if explicitSpecialization || instance.isExplicitSpecialization =>
         signatureTemplateArguments(instance).orElse(writtenTemplateId(instance).flatMap(writtenArguments))
       case _ => None
     }
-    specializedOwnerName(function, explicitSpecialization) match {
-      case None if arguments.isEmpty => templateName
-      case owner                     =>
-        val separator = templateName.lastIndexOf('.')
-        val ownerName = owner.getOrElse(if (separator < 0) "" else templateName.substring(0, separator))
-        val name      = templateName.substring(separator + 1)
-        s"${if (ownerName.isEmpty) "" else s"$ownerName."}$name${arguments.getOrElse("")}"
+    val owner = specializedOwnerName(function, explicitSpecialization).getOrElse(ownerPart)
+    s"${if (owner.isEmpty) "" else s"$owner."}$namePart${arguments.getOrElse("")}"
+  }
+
+  private val AnonymousNamespace = "<anonymous>"
+
+  /** CDT's qualified name of a function, with `<anonymous>` for each unnamed namespace it is in, which CDT leaves out.
+    * The owners are followed only as far as the qualified name goes: to the class of a local class's member.
+    */
+  private def qualifiedNameSegments(function: ICPPBinding): Seq[String] = {
+    val named  = function.getQualifiedName.toSeq.filter(_.nonEmpty)
+    val owners = Iterator
+      .iterate(safeCdtCall(function.getOwner))(_.flatMap(owner => safeCdtCall(owner.getOwner)))
+      .take(32)
+      .takeWhile(_.exists(owner => owner.isInstanceOf[ICPPNamespace] || owner.isInstanceOf[ICPPClassType]))
+      .flatten
+      .toSeq
+    // the number of named segments below each unnamed namespace
+    val unnamed = owners.zipWithIndex.collect {
+      case (namespace: ICPPNamespace, index) if Option(namespace.getName).forall(_.isEmpty) =>
+        1 + owners.take(index).count(owner => Option(owner.getName).exists(_.nonEmpty))
+    }
+    if (unnamed.isEmpty || unnamed.exists(_ > named.size)) named
+    else
+      unnamed.sorted.foldLeft(named) { (segments, below) =>
+        segments.patch(segments.size - below - (segments.size - named.size), Seq(AnonymousNamespace), 0)
+      }
+  }
+
+  /** The type a conversion function converts to, as a signature writes it. */
+  private def conversionName(function: ICPPFunction): String =
+    safeCdtCall(function.getType.getReturnType)
+      .flatMap(signatureTypeName)
+      .getOrElse(cleanType(safeCdtCall(safeGetType(function.getType.getReturnType)).getOrElse(Defines.Any)))
+
+  /** The function a member of a local class is local to, with its parameter types, as compilers write it (`a()` in
+    * `a()::L::m`); CDT's qualified name of such a member starts at the class. `None` for any other function.
+    */
+  private def localScopePrefix(function: ICPPFunction): Option[String] = {
+    @tailrec
+    def enclosing(binding: IBinding, depth: Int): Option[ICPPFunction] =
+      safeCdtCall(binding.getOwner) match {
+        case Some(owner: ICPPFunction)                => Some(owner)
+        case Some(owner: ICPPClassType) if depth < 16 => enclosing(owner, depth + 1)
+        case _                                        => None
+      }
+    safeCdtCall(function.getOwner).collect { case owner: ICPPClassType => owner }.flatMap(enclosing(_, 0)).map {
+      outer =>
+        val parameters = safeCdtCall(outer.getType.getParameterTypes.toSeq).getOrElse(Seq.empty).map { parameter =>
+          signatureTypeName(parameter).getOrElse(cleanType(safeGetType(parameter)))
+        }
+        val varargs =
+          if (!safeCdtCall(outer.getType.takesVarArgs).contains(true)) ""
+          else if (parameters.isEmpty) "..."
+          else ",..."
+        s"${functionQualifiedName(outer)}(${parameters.mkString(",")}$varargs)"
     }
   }
 
@@ -600,7 +661,7 @@ trait FullNameProvider { this: AstCreator =>
   /** An explicitly specialized class's name with its arguments as written. */
   private def writtenClassName(classType: ICPPClassType): Option[String] =
     writtenTemplateId(classType).flatMap(writtenArguments).map { arguments =>
-      (classType.getQualifiedName.toSeq.filter(_.nonEmpty).init :+ s"${classType.getName}$arguments").mkString(".")
+      (qualifiedNameSegments(classType).init :+ s"${classType.getName}$arguments").mkString(".")
     }
 
   /** Whether a function declarator declares an explicit specialization (`template <> ...`). */
@@ -811,17 +872,13 @@ trait FullNameProvider { this: AstCreator =>
       case declarator: CPPASTFunctionDeclarator =>
         safeGetBinding(declarator.getName) match {
           case Some(function: ICPPFunction) if declarator.getName.isInstanceOf[ICPPASTConversionName] =>
-            val tpe        = cleanType(typeFor(declarator.getName.asInstanceOf[ICPPASTConversionName].getTypeId))
             val returnType = cleanType(safeCdtCall(safeGetType(function.getType.getReturnType)).getOrElse(Defines.Any))
-            val fullNameNoSig = specializedOwnerName(function, declaresExplicitSpecialization(declarator)).getOrElse(
-              stripTemplateTags(
-                replaceQualifiedNameSeparator(
-                  function.getQualifiedName.takeWhile(!_.startsWith("operator ")).mkString(".")
-                )
-              )
-            )
-            val fn = if (function.isExternC) { tpe }
-            else { s"$fullNameNoSig.$tpe:${signature(returnType, declarator)}" }
+            val fn         = if (function.isExternC) {
+              cleanType(typeFor(declarator.getName.asInstanceOf[ICPPASTConversionName].getTypeId))
+            } else {
+              val name = functionQualifiedName(function, declaresExplicitSpecialization(declarator))
+              s"$name:${signature(returnType, declarator)}"
+            }
             Option(fn)
           case Some(constructor: ICPPConstructor) =>
             val fn = if (constructor.isExternC) {

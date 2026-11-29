@@ -44,17 +44,18 @@ class FunctionLocalTypeTests extends C2CpgSuite {
     }
 
     "carry its member function, with a body" in {
-      inside(cpg.typeDecl.nameExact("Local").method.fullNameExact("Local.copyIn:void(const char*,int)").l) {
-        case List(copyIn) =>
-          copyIn.isExternal shouldBe false
-          copyIn.body.astChildren.size should be > 0
-          copyIn.local.nameExact("buf").size shouldBe 1
+      inside(
+        cpg.typeDecl.nameExact("Local").method.fullNameExact("f(const char*,int).Local.copyIn:void(const char*,int)").l
+      ) { case List(copyIn) =>
+        copyIn.isExternal shouldBe false
+        copyIn.body.astChildren.size should be > 0
+        copyIn.local.nameExact("buf").size shouldBe 1
       }
     }
 
     "make the code inside that member function body reachable" in {
       cpg.call.nameExact("memcpy").method.fullName.l.sorted shouldBe
-        List("AtFileScope.copyIn:void(const char*,int)", "Local.copyIn:void(const char*,int)")
+        List("AtFileScope.copyIn:void(const char*,int)", "f(const char*,int).Local.copyIn:void(const char*,int)")
     }
 
     "hang the TYPE_DECL off the enclosing function body, just like a function-local enum" in {
