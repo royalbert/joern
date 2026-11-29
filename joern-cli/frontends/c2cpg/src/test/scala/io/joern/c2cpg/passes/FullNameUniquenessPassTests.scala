@@ -51,12 +51,12 @@ class FullNameUniquenessPassTests extends C2CpgSuite {
       )
       cpg.method.fullName.size shouldBe cpg.method.fullName.toSet.size
       cpg.method.nameNot(NamespaceTraversal.globalNamespaceName).fullName.sorted.l shouldBe List(
-        "Foo.foo:bool(T0)",
-        "Foo.foo<duplicate>0:bool(T0)"
+        "Foo.foo:bool(@T0)",
+        "Foo.foo<duplicate>0:bool(@T0)"
       )
       cpg.binding.l.map(b => (b.methodFullName, b.name, b.signature)) shouldBe List(
-        ("Foo.foo:bool(T0)", "foo", "bool(T0)"),
-        ("Foo.foo<duplicate>0:bool(T0)", "foo<duplicate>0", "bool(T0)")
+        ("Foo.foo:bool(@T0)", "foo", "bool(@T0)"),
+        ("Foo.foo<duplicate>0:bool(@T0)", "foo<duplicate>0", "bool(@T0)")
       )
     }
 

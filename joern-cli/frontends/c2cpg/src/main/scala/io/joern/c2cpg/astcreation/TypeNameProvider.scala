@@ -513,14 +513,15 @@ trait TypeNameProvider { this: AstCreator =>
   }
 
   /** A template parameter as a signature writes it. A function template's own parameters are written by their position,
-    * `T0`, `T1`: [temp.over.link] makes two declarations of a function template one function where they differ only in
-    * their parameters' names (`template <typename T> int tw(T)` and `template <typename U> int tw(U)` in two files), so
-    * a name that writes them would give it one name per declaration. A class template's parameters keep their names,
-    * which its definition gives all of its members.
+    * `@T0`, `@T1`: [temp.over.link] makes two declarations of a function template one function where they differ only
+    * in their parameters' names (`template <typename T> int tw(T)` and `template <typename U> int tw(U)` in two files),
+    * so a name that writes them would give it one name per declaration. The `@`, which no C or C++ name can hold, keeps
+    * them apart from a class template's parameter or a type that is named `T0`. A class template's parameters keep
+    * their names, which its definition gives all of its members.
     */
   private def templateParameterName(parameter: ICPPTemplateParameter): Option[String] =
     safeCdtCall(parameter.getOwner) match {
-      case Some(_: ICPPFunctionTemplate) => Some(s"T${parameter.getParameterPosition}")
+      case Some(_: ICPPFunctionTemplate) => Some(s"@T${parameter.getParameterPosition}")
       case _                             => Option(parameter.getName).filter(_.nonEmpty)
     }
 
@@ -581,9 +582,9 @@ trait TypeNameProvider { this: AstCreator =>
     Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))
   }
 
-  /** Joins the parts of a type name, with a space only between two words (`const S*`, `unsigned long`). */
+  /** Joins the parts of a type name, with a space only between two words (`const S*`, `unsigned long`, `const @T0`). */
   private def joinedTypeParts(parts: Seq[String]): String = {
-    def isWordChar(char: Char): Boolean = char.isLetterOrDigit || char == '_'
+    def isWordChar(char: Char): Boolean = char.isLetterOrDigit || char == '_' || char == '@'
     parts.filter(_.nonEmpty).foldLeft("") { (joined, part) =>
       if (joined.nonEmpty && isWordChar(joined.last) && isWordChar(part.head)) s"$joined $part" else joined + part
     }

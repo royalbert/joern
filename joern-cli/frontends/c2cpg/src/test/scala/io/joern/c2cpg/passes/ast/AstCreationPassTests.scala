@@ -274,8 +274,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       val List(fooMethod) = cpg.method.nameExact("foo").l
       val List(fooCall)   = cpg.call.nameExact("foo").l
 
-      fooMethod.fullName shouldBe "foo:void(char*,T0...)"
-      fooCall.methodFullName shouldBe "foo:void(char*,T0...)"
+      fooMethod.fullName shouldBe "foo:void(char*,@T0...)"
+      fooCall.methodFullName shouldBe "foo:void(char*,@T0...)"
 
       fooMethod.fullName shouldBe fooCall.methodFullName
     }
@@ -295,8 +295,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       val List(fooMethod) = cpg.method.nameExact("foo").l
       val List(fooCall)   = cpg.call.nameExact("foo").l
 
-      fooMethod.fullName shouldBe "foo:void(char*,T0&&...)"
-      fooCall.methodFullName shouldBe "foo:void(char*,T0&&...)"
+      fooMethod.fullName shouldBe "foo:void(char*,@T0&&...)"
+      fooCall.methodFullName shouldBe "foo:void(char*,@T0&&...)"
 
       fooMethod.fullName shouldBe fooCall.methodFullName
     }

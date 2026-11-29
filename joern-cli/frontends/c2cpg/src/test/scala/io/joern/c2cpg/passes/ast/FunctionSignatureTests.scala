@@ -92,13 +92,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be three methods, and each call links to the template it instantiates" in {
       cpg.method.nameExact("g").fullName.sorted.l shouldBe List(
-        "g:void(T0,Box<T0*>)",
-        "g:void(T0,Box<T0>)",
-        "g:void(T0,Box<T1>)"
+        "g:void(@T0,Box<@T0*>)",
+        "g:void(@T0,Box<@T0>)",
+        "g:void(@T0,Box<@T1>)"
       )
       cpg.call.nameExact("g").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
-        "g(1, x)" -> List("g:void(T0,Box<T0>)"),
-        "g(1, y)" -> List("g:void(T0,Box<T1>)")
+        "g(1, x)" -> List("g:void(@T0,Box<@T0>)"),
+        "g(1, y)" -> List("g:void(@T0,Box<@T1>)")
       )
     }
   }
@@ -386,7 +386,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
           "It.It:void(const Tlv*,const Tlv*)" -> List(false),
           "Url.Url:void(const char*)"         -> List(false),
           "Copy.from:int(const Buf<N>&)"      -> List(false),
-          "Box.take2:int(Box<T0>&)"           -> List(false)
+          "Box.take2:int(Box<@T0>&)"          -> List(false)
         )
     }
   }
@@ -476,10 +476,10 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         |""".stripMargin)
 
     "be two methods, and each call links to its own" in {
-      cpg.method.nameExact("t").fullName.sorted.l shouldBe List("t:int(A)", "t:int(A...)")
+      cpg.method.nameExact("t").fullName.sorted.l shouldBe List("t:int(@T0)", "t:int(@T0...)")
       cpg.call.nameExact("t").l.map(call => call.code -> call.callee.fullName.l).sortBy(_._1) shouldBe List(
-        "t(1)"    -> List("t:int(A)"),
-        "t(1, 2)" -> List("t:int(A...)")
+        "t(1)"    -> List("t:int(@T0)"),
+        "t(1, 2)" -> List("t:int(@T0...)")
       )
     }
   }
@@ -638,8 +638,31 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       .moreCode("template <typename U> int tw(U u) { return 1; }\ntemplate int tw<int>(int);\n", "b.cpp")
 
     "be one method, written with its template parameters by position, which the call links to" in {
-      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(T0)")
+      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)")
       cpg.call.nameExact("tw").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
+  "Overloaded function templates whose parameter types name a class template's parameter or a class T0" should {
+    val cpg = code("""
+        |template <typename T0> struct S {
+        |  template <typename U> int f(T0 a, U b) { return 1; }
+        |  template <typename U> int f(U a, T0 b) { return 2; }
+        |};
+        |struct T0 {};
+        |template <typename U> int g(T0 a, U b) { return 1; }
+        |template <typename U> int g(U a, T0 b) { return 2; }
+        |int use(S<int> &s) { return s.f(1, 2.0) + s.f(2.0, 1); }
+        |""".stripMargin)
+
+    "be two methods each, a function template's own parameter written apart from any name" in {
+      cpg.method.nameExact("f", "g").isExternal(false).fullName.sorted.l shouldBe List(
+        "S.f:int(@T0,T0)",
+        "S.f:int(T0,@T0)",
+        "g:int(@T0,T0)",
+        "g:int(T0,@T0)"
+      )
+      cpg.call.nameExact("f").l.sortBy(_.code).map(_.callee.lineNumber.l) shouldBe List(List(3), List(4))
     }
   }
 
