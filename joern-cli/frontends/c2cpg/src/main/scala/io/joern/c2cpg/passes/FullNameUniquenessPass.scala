@@ -69,8 +69,8 @@ class FullNameUniquenessPass(cpg: Cpg) extends CpgPass(cpg) {
         // share one are definitions.)
         if (method.isStatic.nonEmpty || !isCFunction) {
           val callCandidates = callsAffected.filter(_.file.exists(_.name == method.filename))
+          // the call's name stays the method's, which keeps its name
           callCandidates.foreach { call =>
-            dstGraph.setNodeProperty(call, PropertyNames.Name, s"${call.name}$suffix")
             dstGraph.setNodeProperty(call, PropertyNames.MethodFullName, newFullName)
           }
         }

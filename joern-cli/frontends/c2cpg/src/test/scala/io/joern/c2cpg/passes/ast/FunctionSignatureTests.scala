@@ -954,6 +954,107 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "A call of a base class's non-virtual operator() through a derived object" should {
+    val cpg = code("""
+        |struct B { int operator()(int v) { return v; } };
+        |struct D : B {};
+        |template <typename T> struct Box { int operator()(T t) { return 0; } };
+        |struct E : Box<int> {};
+        |int use(D& d, E& e) { return d(1) + e(2); }
+        |""".stripMargin)
+
+    "be named as, and link to, the base class's operator" in {
+      cpg.call.nameExact("()").l.map(call => (call.code, call.methodFullName, call.callee.isExternal.l)) shouldBe List(
+        ("d(1)", "B.():int(int)", List(false)),
+        ("e(2)", "Box.():int(T)", List(false))
+      )
+    }
+  }
+
+  "Calls of functions of two files' unnamed namespaces, and of static functions" should {
+    val cpg = code(
+      "namespace { int helper(int x) { return x; } }\nstatic int st(int x) { return x; }\nint a() { return helper(1) + st(1); }\n",
+      "a.cpp"
+    ).moreCode(
+      "namespace { int helper(int x) { return x + 1; } }\nstatic int st(int x) { return x; }\nint b() { return helper(2) + st(2); }\n",
+      "b.cpp"
+    )
+
+    "keep the name of the function they call" in {
+      cpg.call.nameNot("<operator>.*").l.map(call => call.code -> call.name).sorted shouldBe List(
+        "helper(1)" -> "helper",
+        "helper(2)" -> "helper",
+        "st(1)"     -> "st",
+        "st(2)"     -> "st"
+      )
+      cpg.call
+        .nameNot("<operator>.*")
+        .l
+        .map(call => s"${call.file.name.head} -> ${call.callee.filename.l}")
+        .sorted shouldBe List(
+        "a.cpp -> List(a.cpp)",
+        "a.cpp -> List(a.cpp)",
+        "b.cpp -> List(b.cpp)",
+        "b.cpp -> List(b.cpp)"
+      )
+    }
+  }
+
+  "A call of a base class's non-virtual member, a construction of a specialization, and a function reference" should {
+    val cpg = code("""
+        |struct B { int g() { return 1; } };
+        |struct D : B { int h() { return 2; } };
+        |template <typename T> struct Box { T v; int put(T t) { v = t; return 0; } };
+        |struct E : Box<int> {};
+        |int use(D& d, E& e) { return d.g() + d.h() + e.put(1); }
+        |template <typename T> struct A { int v; A() : v(0) {} };
+        |template <> struct A<int> { int w; A() : w(1) {} };
+        |template <typename T> struct P { int v; P() : v(0) {} };
+        |template <typename T> struct P<T*> { int q; P() : q(2) {} };
+        |template <typename T> struct M { int v; M(); };
+        |template <typename T> M<T>::M() : v(0) {}
+        |template <> M<char>::M() : v(5) {}
+        |void make() { A<int> a; P<int*> p; M<char> m; A<long> l; A<int>* n = new A<int>(); }
+        |int (Box<int>::*ref)(int) = &Box<int>::put;
+        |""".stripMargin)
+
+    "link the member call to the base class's method" in {
+      cpg.call
+        .nameNot("<operator>.*")
+        .code("d\\..*|e\\..*")
+        .l
+        .map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "d.g()"    -> List("B.g:int()"),
+        "d.h()"    -> List("D.h:int()"),
+        "e.put(1)" -> List("Box.put:int(T)")
+      )
+    }
+
+    "link each construction to the constructor of its specialization" in {
+      cpg.call.nameExact("A", "P", "M").callee.lineNumber.l.sorted shouldBe List(7, 8, 8, 10, 13)
+    }
+
+    "name the function reference as the method it refers to" in {
+      cpg.methodRef.code("put").methodFullName.l shouldBe List("Box.put:int(T)")
+      cpg.methodRef.code("put").referencedMethod.isExternal.l shouldBe List(false)
+    }
+  }
+
+  "A call of a base class's non-virtual member whose parameter is declared through a typedef" should {
+    val cpg = code("""
+        |typedef unsigned long size_t;
+        |struct B { void m(size_t n) {} };
+        |struct D : B {};
+        |void use(D d) { d.m(1); }
+        |""".stripMargin)
+
+    "be named as, and link to, the base class's method" in {
+      cpg.call.nameExact("m").l.map(call => call.methodFullName -> call.callee.isExternal.l) shouldBe List(
+        "B.m:void(unsigned long)" -> List(false)
+      )
+    }
+  }
+
   "A conversion function declared through a typedef, members of local classes, and a function of an unnamed namespace" should {
     val cpg = code(
       """
@@ -978,9 +1079,11 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "helper:int(int)"
       )
       cpg.call
-        .nameExact("helper")
+        .nameExact("m", "helper")
         .l
         .map(call => call.code -> call.callee.filename.l.zip(call.callee.lineNumber.l)) shouldBe List(
+        "l.m()"     -> List(("a.cpp", 5)),
+        "l.m()"     -> List(("a.cpp", 6)),
         "helper(1)" -> List(("a.cpp", 7)),
         "helper(3)" -> List(("c.cpp", 1))
       )
@@ -1250,7 +1353,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
 
     "name the members of a class local to the source's definition by that function" in {
-      cpg.method.nameExact("put").isExternal(false).fullName.l shouldBe List("N.v(N.E,char*(*)()).Out.put:int(int)")
+      cpg.method.nameExact("put").fullName.l shouldBe List("N.v(N.E,char*(*)()).Out.put:int(int)")
     }
   }
 
