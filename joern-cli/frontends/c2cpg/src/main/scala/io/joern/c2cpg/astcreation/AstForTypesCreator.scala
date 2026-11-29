@@ -205,9 +205,10 @@ trait AstForTypesCreator { this: AstCreator =>
     )
     val constructorCallName = tpe.split("\\.").lastOption.getOrElse(tpe)
     val initCode            = code(init).stripPrefix("{").stripSuffix("}").stripPrefix("(").stripSuffix(")")
-    val signature           = s"${Defines.Void}(${initializerSignature(init)})"
-    val fullNameWithSig     = s"$tpe.$constructorCallName:$signature"
-    val leftAst             = astForDeclaratorName(declarator)
+    val signature           =
+      constructorCallSignature(declarator).getOrElse(s"${Defines.Void}(${initializerSignature(init)})")
+    val fullNameWithSig = s"$tpe.$constructorCallName:$signature"
+    val leftAst         = astForDeclaratorName(declarator)
 
     init match {
       case i: IASTEqualsInitializer =>

@@ -576,24 +576,24 @@ class MethodTests extends C2CpgSuite {
           |""".stripMargin,
         "test.cpp"
       )
-      val List(deleted) = cpg.method.fullNameExact("Deleted.Deleted:void(Deleted&)").l
+      val List(deleted) = cpg.method.fullNameExact("Deleted.Deleted:void(const Deleted&)").l
       deleted.modifier.modifierType.sorted.l shouldBe List(
         ModifierTypes.CONSTRUCTOR,
         Defines.ModifierDeleted,
         ModifierTypes.PUBLIC
       ).sorted
 
-      val List(defaulted) = cpg.method.fullNameExact("Defaulted.Defaulted:void(Defaulted&)").l
+      val List(defaulted) = cpg.method.fullNameExact("Defaulted.Defaulted:void(const Defaulted&)").l
       defaulted.modifier.modifierType.sorted.l shouldBe List(
         ModifierTypes.CONSTRUCTOR,
         Defines.ModifierDefaulted,
         ModifierTypes.PUBLIC
       ).sorted
 
-      val List(declaredOnly) = cpg.method.fullNameExact("DeclaredOnly.DeclaredOnly:void(DeclaredOnly&)").l
+      val List(declaredOnly) = cpg.method.fullNameExact("DeclaredOnly.DeclaredOnly:void(const DeclaredOnly&)").l
       declaredOnly.modifier.modifierType.l shouldBe List(ModifierTypes.CONSTRUCTOR, ModifierTypes.PUBLIC)
 
-      val List(userBody) = cpg.method.fullNameExact("UserBody.UserBody:void(UserBody&)").l
+      val List(userBody) = cpg.method.fullNameExact("UserBody.UserBody:void(const UserBody&)").l
       userBody.modifier.modifierType.sorted.l shouldBe List(ModifierTypes.CONSTRUCTOR, ModifierTypes.PUBLIC)
 
       cpg.typeDecl
@@ -618,7 +618,7 @@ class MethodTests extends C2CpgSuite {
         List(Defines.ModifierDefaulted, ModifierTypes.PUBLIC).sorted
       cpg.method.fullNameExact("B.~B:ANY()").modifier.modifierType.sorted.l shouldBe
         List(Defines.ModifierDeleted, ModifierTypes.PUBLIC).sorted
-      cpg.method.fullNameExact("A.=:A&(A&)").modifier.modifierType.sorted.l shouldBe
+      cpg.method.fullNameExact("A.=:A&(const A&)").modifier.modifierType.sorted.l shouldBe
         List(Defines.ModifierDeleted, ModifierTypes.PUBLIC).sorted
       cpg.method.fullNameExact("A.=:A&(A&&)").modifier.modifierType.sorted.l shouldBe
         List(Defines.ModifierDefaulted, ModifierTypes.PUBLIC).sorted
@@ -633,10 +633,10 @@ class MethodTests extends C2CpgSuite {
         "test.cpp"
       )
       // code is only the macro invocation here, so the modifier is the only witness
-      cpg.method.fullNameExact("M.M:void(M&)").code.l shouldBe List("DISALLOW_COPY(M)")
-      cpg.method.fullNameExact("M.M:void(M&)").modifier.modifierType.sorted.l shouldBe
+      cpg.method.fullNameExact("M.M:void(const M&)").code.l shouldBe List("DISALLOW_COPY(M)")
+      cpg.method.fullNameExact("M.M:void(const M&)").modifier.modifierType.sorted.l shouldBe
         List(ModifierTypes.CONSTRUCTOR, Defines.ModifierDeleted, ModifierTypes.PUBLIC).sorted
-      cpg.method.fullNameExact("M.=:M&(M&)").modifier.modifierType.sorted.l shouldBe
+      cpg.method.fullNameExact("M.=:M&(const M&)").modifier.modifierType.sorted.l shouldBe
         List(Defines.ModifierDeleted, ModifierTypes.PUBLIC).sorted
     }
 
@@ -658,7 +658,7 @@ class MethodTests extends C2CpgSuite {
         ModifierTypes.CONSTRUCTOR,
         ModifierTypes.PUBLIC
       )
-      cpg.method.fullNameExact("C.C:void(C&)").modifier.modifierType.sorted.l shouldBe
+      cpg.method.fullNameExact("C.C:void(const C&)").modifier.modifierType.sorted.l shouldBe
         List(ModifierTypes.CONSTRUCTOR, Defines.ModifierDefaulted, ModifierTypes.PUBLIC).sorted
       cpg.method.nameExact("foo", "bar").modifier.modifierType.l shouldBe List.empty
     }
@@ -677,7 +677,7 @@ class MethodTests extends C2CpgSuite {
           |""".stripMargin,
         "test.cpp"
       )
-      cpg.method.isConstructor.fullName.sorted.l shouldBe List("S.S:void()", "S.S:void(S&)")
+      cpg.method.isConstructor.fullName.sorted.l shouldBe List("S.S:void()", "S.S:void(const S&)")
       cpg.method.fullNameExact("S.m:void()").modifier.modifierType.l shouldBe List(ModifierTypes.PUBLIC)
       cpg.method.fullNameExact("S.~S:ANY()").modifier.modifierType.l shouldBe List(ModifierTypes.PUBLIC)
     }
@@ -966,7 +966,10 @@ class MethodTests extends C2CpgSuite {
         "test.cpp"
       )
       val ops = cpg.method.name("\\[\\].*").fullName.sorted.l
-      ops shouldBe List("_json_value.[]:_json_value&(char*)<const>", "_json_value.[]:_json_value&(int)<const>")
+      ops shouldBe List(
+        "_json_value.[]:const _json_value&(const char*)<const>",
+        "_json_value.[]:const _json_value&(int)<const>"
+      )
     }
 
     "not produce cross-method refs for static members with external definitions" in {
@@ -1096,7 +1099,7 @@ class MethodTests extends C2CpgSuite {
     )
 
     "carry both the access and the deleted modifier" in {
-      inside(cpg.method.fullNameExact("NoCopy.NoCopy:void(NoCopy&)").l) { case List(constructor) =>
+      inside(cpg.method.fullNameExact("NoCopy.NoCopy:void(const NoCopy&)").l) { case List(constructor) =>
         constructor.modifier.modifierType.l shouldBe
           List(ModifierTypes.CONSTRUCTOR, ModifierTypes.PRIVATE, Defines.ModifierDeleted)
       }

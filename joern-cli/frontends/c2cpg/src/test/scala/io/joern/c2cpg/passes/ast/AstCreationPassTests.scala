@@ -38,7 +38,7 @@ class AstCreationPassTests extends AstC2CpgSuite {
           |""".stripMargin)
       val List(foo) = cpg.method("foo").l
       foo.fullName shouldBe "foo"
-      foo.signature shouldBe "int(char*,...)"
+      foo.signature shouldBe "int(const char*,...)"
       val List(a1, ellipsis1) = foo.parameter.l
       a1.name shouldBe "a"
       a1.code shouldBe "const char *a"
@@ -53,7 +53,7 @@ class AstCreationPassTests extends AstC2CpgSuite {
 
       val List(bar) = cpg.method("bar").l
       bar.fullName shouldBe "bar"
-      bar.signature shouldBe "int(char*,...)"
+      bar.signature shouldBe "int(const char*,...)"
       val List(a2, ellipsis2) = bar.parameter.l
       a2.name shouldBe "a"
       a2.code shouldBe "const char *a"
@@ -80,12 +80,12 @@ class AstCreationPassTests extends AstC2CpgSuite {
         "foo.cpp"
       )
       val List(fooCall) = cpg.call.nameExact("foo").l
-      fooCall.methodFullName shouldBe "foo:int(char*,...)"
-      fooCall.signature shouldBe "int(char*,...)"
+      fooCall.methodFullName shouldBe "foo:int(const char*,...)"
+      fooCall.signature shouldBe "int(const char*,...)"
 
       val List(foo) = cpg.method("foo").l
-      foo.fullName shouldBe "foo:int(char*,...)"
-      foo.signature shouldBe "int(char*,...)"
+      foo.fullName shouldBe "foo:int(const char*,...)"
+      foo.signature shouldBe "int(const char*,...)"
       val List(a1, ellipsis1) = foo.parameter.l
       a1.name shouldBe "a"
       a1.code shouldBe "const char *a"
@@ -99,8 +99,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       ellipsis1.isVariadic shouldBe true
 
       val List(bar) = cpg.method("bar").l
-      bar.fullName shouldBe "bar:int(char*,...)"
-      bar.signature shouldBe "int(char*,...)"
+      bar.fullName shouldBe "bar:int(const char*,...)"
+      bar.signature shouldBe "int(const char*,...)"
       val List(a2, ellipsis2) = foo.parameter.l
       a2.name shouldBe "a"
       a2.code shouldBe "const char *a"
@@ -180,8 +180,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       val List(foo1, foo2) = cpg.method.nameExact("foo").l
       foo1.fullName shouldBe "tpe.foo:char(char_type,char)<const>"
       foo1.signature shouldBe "char(char_type,char)<const>"
-      foo2.fullName shouldBe "tpe.foo:wchar_t*(char_type*,char_type*,char,char*)<const>"
-      foo2.signature shouldBe "wchar_t*(char_type*,char_type*,char,char*)<const>"
+      foo2.fullName shouldBe "tpe.foo:wchar_t*(const char_type*,const char_type*,char,char*)<const>"
+      foo2.signature shouldBe "wchar_t*(const char_type*,const char_type*,char,char*)<const>"
     }
 
     "be correct for the ellipsis parameter whatever precedes it" in {
@@ -212,14 +212,14 @@ class AstCreationPassTests extends AstC2CpgSuite {
         args.typeFullName shouldBe "int*"
         args.isVariadic shouldBe true
       }
-      cpg.method.nameExact("withChar").signature.l shouldBe List("int(char*,...)")
+      cpg.method.nameExact("withChar").signature.l shouldBe List("int(const char*,...)")
       cpg.method.nameExact("withDouble").signature.l shouldBe List("int(double,...)")
       cpg.method.nameExact("member").signature.l shouldBe List("int(int*,...)")
     }
     "be correct for packed args" in {
       val cpg = code("void foo(int x, int*... args) {};", "test.cpp")
       inside(cpg.method("foo").l) { case List(m) =>
-        m.signature shouldBe "void(int,int*)"
+        m.signature shouldBe "void(int,int*...)"
         inside(m.parameter.l) { case List(x, args) =>
           x.name shouldBe "x"
           x.code shouldBe "int x"
@@ -274,8 +274,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       val List(fooMethod) = cpg.method.nameExact("foo").l
       val List(fooCall)   = cpg.call.nameExact("foo").l
 
-      fooMethod.fullName shouldBe "foo:void(char*,Args)"
-      fooCall.methodFullName shouldBe "foo:void(char*,Args)"
+      fooMethod.fullName shouldBe "foo:void(char*,Args...)"
+      fooCall.methodFullName shouldBe "foo:void(char*,Args...)"
 
       fooMethod.fullName shouldBe fooCall.methodFullName
     }
@@ -295,8 +295,8 @@ class AstCreationPassTests extends AstC2CpgSuite {
       val List(fooMethod) = cpg.method.nameExact("foo").l
       val List(fooCall)   = cpg.call.nameExact("foo").l
 
-      fooMethod.fullName shouldBe "foo:void(char*,Args&&)"
-      fooCall.methodFullName shouldBe "foo:void(char*,Args&&)"
+      fooMethod.fullName shouldBe "foo:void(char*,Args&&...)"
+      fooCall.methodFullName shouldBe "foo:void(char*,Args&&...)"
 
       fooMethod.fullName shouldBe fooCall.methodFullName
     }

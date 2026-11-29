@@ -221,8 +221,61 @@ trait FullNameProvider { this: AstCreator =>
   }
 
   protected def signature(returnType: String, methodLike: MethodLike): String = {
-    val constFlag = constSuffix(methodLike)
-    StringUtils.normalizeSpace(s"$returnType${parameterListSignature(methodLike)}$constFlag")
+    val constFlag  = constSuffix(methodLike)
+    val returnPart = signatureReturnType(methodLike).getOrElse(returnType)
+    StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$constFlag")
+  }
+
+  /** The binding of the function a method-like declares or defines; `None` for a lambda. */
+  private def functionBinding(methodLike: IASTNode): Option[IFunction] = {
+    val declarator = methodLike match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+      case declarator: IASTFunctionDeclarator => Option(declarator)
+      case _                                  => None
+    }
+    declarator
+      .flatMap(found => Option(ASTQueries.findInnermostDeclarator(found)))
+      .flatMap(innermost => safeGetBinding(innermost.getName))
+      .collect { case function: IFunction => function }
+  }
+
+  /** The return type a function's signature writes, as a call's signature writes it; `None` for a constructor, whose
+    * signature returns `void`, for a template's deduced return type, and where CDT cannot name the type.
+    */
+  private def signatureReturnType(methodLike: MethodLike): Option[String] = {
+    functionBinding(methodLike).filterNot(_.isInstanceOf[ICPPConstructor]).flatMap {
+      case template: ICPPFunctionTemplate if hasDeducedReturnType(template) => None
+      case function => safeCdtCall(function.getType.getReturnType).flatMap(signatureTypeName)
+    }
+  }
+
+  /** The parameter types a function's signature writes, from the function's type as CDT resolves it in this file (as a
+    * call's signature writes them), one per declared parameter; empty where they cannot be matched to the declared
+    * parameters.
+    */
+  private def signatureParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
+    functionBinding(func)
+      .flatMap(function => safeCdtCall(function.getType.getParameterTypes.toSeq))
+      .filter(_.size == count)
+      .map(_.map(signatureTypeName))
+      .getOrElse(Seq.empty)
+  }
+
+  /** The parameter types of a function as written, as a signature writes them where CDT cannot resolve them, one per
+    * declared parameter; empty where they cannot be matched to the declared parameters.
+    */
+  private def declaredParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
+    val declarator = func match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+      case declarator: IASTFunctionDeclarator => Option(declarator)
+      case _                                  => None
+    }
+    declarator
+      .collect { case function: IASTFunctionDeclarator => function }
+      .flatMap(function => safeCdtCall(ASTStringUtil.getParameterSignatureArray(function).toSeq))
+      .filter(_.size == count)
+      .map(_.map(declaredSignatureTypeName))
+      .getOrElse(Seq.empty)
   }
 
   private def shortNameForIASTName(node: IASTName): String = {
@@ -291,14 +344,51 @@ trait FullNameProvider { this: AstCreator =>
     }
   }
 
+  private def isVoidParameter(parameter: IASTParameterDeclaration): Boolean = {
+    parameter.getDeclSpecifier match {
+      case simple: IASTSimpleDeclSpecifier =>
+        simple.getType == IASTSimpleDeclSpecifier.t_void && parameter.getDeclarator.getPointerOperators.isEmpty &&
+        parameter.getDeclarator.getNestedDeclarator == null &&
+        !parameter.getDeclarator.isInstanceOf[IASTArrayDeclarator] &&
+        !parameter.getDeclarator.isInstanceOf[IASTFunctionDeclarator]
+      case _ => false
+    }
+  }
+
   private def parameterListSignature(func: IASTNode): String = {
-    val parameter = parameters(func)
-    val elements  = parameter.map {
-      case p: IASTParameterDeclaration => typeForDeclSpecifier(p.getDeclSpecifier)
-      case other                       => typeForDeclSpecifier(other)
+    val parameter = parameters(func) match {
+      // `f(void)` declares no parameter in C++, as `f()` does
+      case Seq(only: IASTParameterDeclaration)
+          if func.isInstanceOf[ICPPASTFunctionDeclarator | ICPPASTFunctionDefinition] && isVoidParameter(only) =>
+        Seq.empty
+      case other => other
+    }
+    val own      = ownParameterTypes(func, parameter.size)
+    val resolved = signatureParameterTypes(func, parameter.size)
+    val declared = declaredParameterTypes(func, parameter.size)
+    val elements = parameter.zipWithIndex.map {
+      case (p: IASTParameterDeclaration, index) =>
+        own
+          .lift(index)
+          .flatten
+          .orElse(resolved.lift(index).flatten)
+          .orElse(declared.lift(index).flatten)
+          .getOrElse(typeForDeclSpecifier(p.getDeclSpecifier))
+      case (other, _) => typeForDeclSpecifier(other)
     }
     val variadicString = variadicStringForFunction(func, parameter)
     s"(${elements.mkString(",")}$variadicString)"
+  }
+
+  /** `operatorTypedefParameterTypes` of a function declaration or definition. */
+  private def ownParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
+    val declarator = func match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+      case declarator: IASTFunctionDeclarator => Option(declarator)
+      case _                                  => None
+    }
+    val bound = functionBinding(func).flatMap(function => safeCdtCall(function.getType))
+    declarator.map(operatorTypedefParameterTypes(_, bound, count)).getOrElse(Seq.empty)
   }
 
   private def shortNameForIASTDeclarator(declarator: IASTDeclarator): String = {
