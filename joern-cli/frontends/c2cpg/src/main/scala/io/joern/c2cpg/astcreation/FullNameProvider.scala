@@ -299,17 +299,20 @@ trait FullNameProvider { this: AstCreator =>
   /** The parameter types of a function as written, as a signature writes them where CDT cannot resolve them, one per
     * declared parameter; empty where they cannot be matched to the declared parameters.
     */
-  private def declaredParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
+  protected def declaredParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
     val declarator = func match {
       case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
       case declarator: IASTFunctionDeclarator => Option(declarator)
       case _                                  => None
     }
+    val declarations = parameters(func)
     declarator
       .collect { case function: IASTFunctionDeclarator => function }
       .flatMap(function => safeCdtCall(ASTStringUtil.getParameterSignatureArray(function).toSeq))
       .filter(_.size == count)
-      .map(_.map(declaredSignatureTypeName))
+      .map(_.zipWithIndex.map { case (text, index) =>
+        declaredSignatureTypeName(declarations.lift(index).fold(text)(withAddressArguments(_, text)))
+      })
       .getOrElse(Seq.empty)
   }
 

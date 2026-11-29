@@ -1029,4 +1029,32 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Overloads on instances of a template with a pointer value, declared in one file and defined in another" should {
+    val header =
+      "namespace n { int g1, g2; }\nint g3;\ntemplate <int *P> struct Ptr {};\nint f(Ptr<&n::g1> p);\nint f(Ptr<&n::g2> p);\nint f(Ptr<&g3> p);\nint f(Ptr<nullptr> p);\nint k(Ptr<&g3> p);\n"
+    val cpg = code(header, "p.hpp")
+      .moreCode("#include \"p.hpp\"\nint use() { Ptr<&g3> q; return f(Ptr<&n::g1>()) + f(q) + k(q); }\n", "u.cpp")
+      .moreCode(
+        "#include \"p.hpp\"\nusing namespace n;\nint f(Ptr<&g1> p) { return 1; }\nint f(Ptr<&g3> p) { return 3; }\nint k(Ptr<&g3> p) { return 4; }\n",
+        "d.cpp"
+      )
+
+    "be named by the entities, and each call linked to its definition" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "f:int(Ptr<&g3>)",
+        "f:int(Ptr<&n.g1>)",
+        "f:int(Ptr<&n.g2>)",
+        "f:int(Ptr<nullptr>)"
+      )
+      cpg.call
+        .nameExact("f", "k")
+        .l
+        .sortBy(_.code)
+        .map(call => call.code -> call.callee.map(_.filename).l) shouldBe List(
+        "f(Ptr<&n::g1>())" -> List("d.cpp"),
+        "f(q)"             -> List("d.cpp"),
+        "k(q)"             -> List("d.cpp")
+      )
+    }
+  }
 }

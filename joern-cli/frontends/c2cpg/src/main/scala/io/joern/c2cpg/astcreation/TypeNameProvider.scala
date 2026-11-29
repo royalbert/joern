@@ -816,17 +816,25 @@ trait TypeNameProvider { this: AstCreator =>
     }
 
   /** A non-type template argument whose value is a number, as a name of the instance writes it: the number where the
-    * parameter's type is fixed (`Fixed<1>`), else the number with its type, `(T)N` (`Val<(int)0>`, `Val<(bool)0>`,
-    * `Val<(E)0>` with an enumeration by its full name, `Val<(int*)0>`), as values of different types are different
-    * arguments of a parameter declared `auto` or of a dependent type. `None` for a value that is not a number.
+    * parameter's type is fixed (`Fixed<1>`, `Ptr<nullptr>` for a null pointer), else the number with its type, `(T)N`
+    * (`Val<(int)0>`, `Val<(bool)0>`, `Val<(E)0>` with an enumeration by its full name, `Val<(int*)0>`), as values of
+    * different types are different arguments of a parameter declared `auto` or of a dependent type. `None` for a value
+    * that is not a number.
     */
   protected def templateValueArgument(
     argument: ICPPTemplateArgument,
     parameter: Option[ICPPTemplateParameter]
   ): Option[String] =
     safeCdtCall(argument.getNonTypeValue.numberValue).flatMap { value =>
-      if (hasFixedValueType(parameter)) Some(value.toString)
-      else {
+      if (hasFixedValueType(parameter)) {
+        // a null pointer is `nullptr`, as `0` is no argument of a parameter of pointer type
+        val pointer =
+          safeCdtCall(SemanticUtil.getNestedType(argument.getTypeOfNonTypeValue, SemanticUtil.TDEF)).exists {
+            case _: IPointerType => true
+            case _               => false
+          }
+        Some(if (pointer && value.longValue == 0) "nullptr" else value.toString)
+      } else {
         safeCdtCall(SemanticUtil.getNestedType(argument.getTypeOfNonTypeValue, SemanticUtil.TDEF | SemanticUtil.CVTYPE))
           .flatMap(tpe => safeCdtCall(renderedSignatureType(tpe, "", NoQualifiers, top = true, depth = 0)).flatten)
           .map(tpe => s"($tpe)$value")
@@ -874,12 +882,52 @@ trait TypeNameProvider { this: AstCreator =>
             Option
               .when(!safeCdtCall(argument.getNonTypeEvaluation.isValueDependent).getOrElse(true))(())
               .flatMap(_ => safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
-              .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))
+              // CDT keeps no entity for an address value (`&g1` is `int *<unknown>`): such a type is written as declared
+              // (`withAddressArguments`)
+              .filter(text =>
+                text.nonEmpty && !text.contains("?") && !text.contains("#") && !text.contains("<unknown>")
+              )
           )
       }
     }
     Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))
   }
+
+  /** The text of a type as written in `node`, with each address of an entity among its template arguments written by
+    * the entity's full name: `Ptr<&g1>` is `Ptr<&n::g1>` where `g1` is `n::g1`. CDT keeps no entity for such a value
+    * (it gives `&g1` the value `int *<unknown>`) and so gives `Ptr<&g1>` and `Ptr<&g2>` one type, which only the text
+    * tells apart.
+    */
+  protected def withAddressArguments(node: IASTNode, text: String): String = {
+    def addresses(node: IASTNode, depth: Int): Seq[(String, String)] = {
+      val own = node match {
+        case templateId: ICPPASTTemplateId =>
+          templateId.getTemplateArguments.toSeq.collect {
+            case unary: IASTUnaryExpression if unary.getOperator == IASTUnaryExpression.op_amper =>
+              unary.getOperand match {
+                case id: IASTIdExpression =>
+                  safeGetBinding(id.getName)
+                    .collect { case binding: ICPPBinding => binding }
+                    .flatMap(binding => safeCdtCall(ASTTypeUtil.getQualifiedName(binding)))
+                    .map(qualified => (id.getName.toString, qualified))
+                case _ => None
+              }
+          }.flatten
+        case _ => Seq.empty
+      }
+      if (depth > 8) own else own ++ node.getChildren.toSeq.flatMap(addresses(_, depth + 1))
+    }
+    addresses(node, 0).foldLeft(text) { case (written, (name, qualified)) =>
+      val pattern = s"&\\s*(::)?${java.util.regex.Pattern.quote(name)}(?![A-Za-z0-9_])"
+      written.replaceAll(pattern, java.util.regex.Matcher.quoteReplacement(s"&$qualified"))
+    }
+  }
+
+  /** Whether CDT's type holds a value it does not know, as the address of an entity among a template instance's
+    * arguments (`Ptr<&g1>` is `Ptr<int *<unknown>>`).
+    */
+  protected def hasUnknownValue(tpe: IType): Boolean =
+    safeCdtCall(ASTTypeUtil.getType(tpe, false)).exists(_.contains("<unknown>"))
 
   /** Joins the parts of a type name, with a space only between two words (`const S*`, `unsigned long`, `const @T0`). */
   private def joinedTypeParts(parts: Seq[String]): String = {

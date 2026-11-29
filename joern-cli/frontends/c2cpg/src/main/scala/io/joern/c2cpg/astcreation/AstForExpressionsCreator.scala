@@ -18,8 +18,10 @@ import org.eclipse.cdt.internal.core.dom.parser.cpp.{
   CPPASTFoldExpression,
   CPPASTIdExpression,
   CPPASTQualifiedName,
-  CPPClosureType
+  CPPClosureType,
+  ICPPInternalBinding
 }
+import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -267,39 +269,42 @@ trait AstForExpressionsCreator { this: AstCreator =>
       case Some(functionType: ICPPFunctionType) =>
         functionNameExpr match {
           case idExpr: CPPASTIdExpression if safeGetBinding(idExpr).exists(_.isInstanceOf[ICPPFunction]) =>
-            val function       = idExpr.getName.getBinding.asInstanceOf[ICPPFunction]
-            val name           = replaceOperator(StringUtils.normalizeSpace(idExpr.getName.getLastName.toString))
-            val specialization = explicitSpecialization(function).map(_._1)
-            val signature      = if (function.isExternC) { "" }
-            else {
-              val parameters = (specialization, function) match {
-                case (Some(explicit), _)                            => functionTypeToSignature(explicit.getType)
-                case (None, functionInstance: ICPPFunctionInstance) =>
-                  functionInstanceToSignature(functionInstance, functionType)
-                case (None, member) if templateMember(member).isDefined =>
-                  functionTypeToSignature(
-                    templateMember(member)
-                      .flatMap(templateSide => safeCdtCall(templateSide.getType))
-                      .getOrElse(functionType)
-                  )
-                case _ => functionTypeToSignature(functionType)
+            val function              = idExpr.getName.getBinding.asInstanceOf[ICPPFunction]
+            val name                  = replaceOperator(StringUtils.normalizeSpace(idExpr.getName.getLastName.toString))
+            val (fullName, signature) = mergedDeclarationName(function, functionType, call).getOrElse {
+              val specialization = explicitSpecialization(function).map(_._1)
+              val signature      = if (function.isExternC) { "" }
+              else {
+                val parameters = (specialization, function) match {
+                  case (Some(explicit), _)                            => functionTypeToSignature(explicit.getType)
+                  case (None, functionInstance: ICPPFunctionInstance) =>
+                    functionInstanceToSignature(functionInstance, functionType)
+                  case (None, member) if templateMember(member).isDefined =>
+                    functionTypeToSignature(
+                      templateMember(member)
+                        .flatMap(templateSide => safeCdtCall(templateSide.getType))
+                        .getOrElse(functionType)
+                    )
+                  case _ => functionTypeToSignature(functionType)
+                }
+                // a member function called without an object expression has the qualifiers of its METHOD's signature, and a
+                // template's instance the template's head
+                val template = specialization match {
+                  case Some(_) => None
+                  case None    =>
+                    templateMember(function).orElse(function match {
+                      case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
+                      case _                              => None
+                    })
+                }
+                s"$parameters${qualifierSuffix(functionType)}${template.map(templateHeadSuffix).getOrElse("")}"
               }
-              // a member function called without an object expression has the qualifiers of its METHOD's signature, and a
-              // template's instance the template's head
-              val template = specialization match {
-                case Some(_) => None
-                case None    =>
-                  templateMember(function).orElse(function match {
-                    case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
-                    case _                              => None
-                  })
+              val fullName = if (function.isExternC) {
+                StringUtils.normalizeSpace(name)
+              } else {
+                s"${functionQualifiedName(specialization.getOrElse(function), specialization.isDefined)}:$signature"
               }
-              s"$parameters${qualifierSuffix(functionType)}${template.map(templateHeadSuffix).getOrElse("")}"
-            }
-            val fullName = if (function.isExternC) {
-              StringUtils.normalizeSpace(name)
-            } else {
-              s"${functionQualifiedName(specialization.getOrElse(function), specialization.isDefined)}:$signature"
+              (fullName, signature)
             }
             val callCpgNode = callNode(
               call,
@@ -434,6 +439,89 @@ trait AstForExpressionsCreator { this: AstCreator =>
             createCallAst(callCpgNode, args, base = Some(instanceAst), receiver = Some(instanceAst))
         }
       case _ => astForCppCallExpressionUntyped(call)
+    }
+  }
+
+  /** The name of a function called with a parameter type that is an instance of a template with the address of an
+    * entity among its arguments (`f(Ptr<&g1>)`), as its METHOD is named (`withAddressArguments`). CDT gives `Ptr<&g1>`
+    * and `Ptr<&g2>` one type, and so makes one function of `f(Ptr<&g1>)` and `f(Ptr<&g2>)`; the declaration called is
+    * then the one whose parameter types as written are the call's argument types as written, where the arguments write
+    * them (`f(Ptr<&g1>())`, or a variable declared `Ptr<&g1> p`). `None` for any other call, or where no one
+    * declaration matches.
+    */
+  private def mergedDeclarationName(
+    function: ICPPFunction,
+    functionType: IFunctionType,
+    call: IASTFunctionCallExpression
+  ): Option[(String, String)] = {
+    val unnamed = safeCdtCall(functionType.getParameterTypes.toSeq).getOrElse(Seq.empty).map(hasUnknownValue)
+    function match {
+      case internal: ICPPInternalBinding if unnamed.contains(true) =>
+        val nodes = (Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten)
+          .filter(_ != null)
+          .flatMap(node =>
+            Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(8).collectFirst {
+              case declarator: IASTFunctionDeclarator if !declarator.getParent.isInstanceOf[IASTDeclarator] =>
+                declarator.getParent match {
+                  case definition: IASTFunctionDefinition => definition: FullNameProvider.MethodLike
+                  case _                                  => declarator: FullNameProvider.MethodLike
+                }
+            }
+          )
+          .distinct
+        val named = nodes.map(node => (node, methodFullNameInfo(node)))
+        if (named.map(_._2.fullName).distinct.size == 1)
+          named.headOption.map(_._2).map(info => (info.fullName, info.signature))
+        else {
+          val arguments = call.getArguments.toSeq.map(writtenArgumentType)
+          val matching  = named.filter { case (node, _) =>
+            val declared = declaredParameterTypes(node, unnamed.size)
+            declared.size == unnamed.size && unnamed.indices.forall { index =>
+              !unnamed(index) || arguments.lift(index).flatten.exists(declared(index).contains)
+            }
+          }
+          Option
+            .when(matching.map(_._2.fullName).distinct.size == 1)(matching.head._2)
+            .map(info => (info.fullName, info.signature))
+        }
+      case _ => None
+    }
+  }
+
+  /** The type of a call's argument as written, as a signature writes a declared parameter type: of a temporary
+    * (`Ptr<&g1>()`), or of a variable or parameter declared with it (`Ptr<&g1> p`). `None` for any other argument.
+    */
+  private def writtenArgumentType(argument: IASTInitializerClause): Option[String] = {
+    val specifier = argument match {
+      case construction: ICPPASTSimpleTypeConstructorExpression => Option(construction.getDeclSpecifier)
+      case call: IASTFunctionCallExpression                     =>
+        call.getFunctionNameExpression match {
+          case id: IASTIdExpression if id.getName.getLastName.isInstanceOf[ICPPASTTemplateId] => Some(id.getName)
+          case _                                                                              => None
+        }
+      case id: IASTIdExpression =>
+        safeGetBinding(id.getName).collect { case variable: (ICPPInternalBinding & IVariable) => variable }.flatMap {
+          variable =>
+            (Option(variable.getDefinition).toSeq ++ Option(variable.getDeclarations).toSeq.flatten)
+              .filter(_ != null)
+              .flatMap(name => Option(name.getParent))
+              .collectFirst {
+                case declarator: IASTDeclarator if declarator.getPointerOperators.isEmpty =>
+                  declarator.getParent match {
+                    case simple: IASTSimpleDeclaration       => Option(simple.getDeclSpecifier)
+                    case parameter: IASTParameterDeclaration => Option(parameter.getDeclSpecifier)
+                    case _                                   => None
+                  }
+              }
+              .flatten
+        }
+      case _ => None
+    }
+    specifier.flatMap {
+      case named: IASTNamedTypeSpecifier =>
+        declaredSignatureTypeName(withAddressArguments(named, ASTStringUtil.getSignatureString(named, null)))
+      case name: IASTName => declaredSignatureTypeName(withAddressArguments(name, name.toString))
+      case _              => None
     }
   }
 
