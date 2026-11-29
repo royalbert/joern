@@ -9,7 +9,7 @@ import org.eclipse.cdt.core.dom.ast.cpp.*
 import org.eclipse.cdt.internal.core.dom.parser.ASTQueries
 import org.eclipse.cdt.internal.core.dom.parser.c.{CASTFunctionDeclarator, CVariable}
 import org.eclipse.cdt.internal.core.dom.parser.cpp.*
-import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.EvalBinding
+import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{EvalBinding, SemanticUtil}
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
@@ -344,15 +344,24 @@ trait FullNameProvider { this: AstCreator =>
     }
   }
 
+  /** Whether a parameter is the `void` of `f(void)`, also written through a typedef of `void` (`f(VOID)`). */
   private def isVoidParameter(parameter: IASTParameterDeclaration): Boolean = {
-    parameter.getDeclSpecifier match {
-      case simple: IASTSimpleDeclSpecifier =>
-        simple.getType == IASTSimpleDeclSpecifier.t_void && parameter.getDeclarator.getPointerOperators.isEmpty &&
-        parameter.getDeclarator.getNestedDeclarator == null &&
-        !parameter.getDeclarator.isInstanceOf[IASTArrayDeclarator] &&
-        !parameter.getDeclarator.isInstanceOf[IASTFunctionDeclarator]
+    val declarator = parameter.getDeclarator
+    val plain      = declarator.getPointerOperators.isEmpty && declarator.getNestedDeclarator == null &&
+      !declarator.isInstanceOf[IASTArrayDeclarator] && !declarator.isInstanceOf[IASTFunctionDeclarator]
+    plain && (parameter.getDeclSpecifier match {
+      case simple: IASTSimpleDeclSpecifier => simple.getType == IASTSimpleDeclSpecifier.t_void
+      case named: IASTNamedTypeSpecifier   =>
+        safeGetBinding(named.getName).exists {
+          case typedef: ITypedef =>
+            safeCdtCall(SemanticUtil.getNestedType(typedef, SemanticUtil.TDEF | SemanticUtil.CVTYPE)).exists {
+              case basic: IBasicType => basic.getKind == IBasicType.Kind.eVoid
+              case _                 => false
+            }
+          case _ => false
+        }
       case _ => false
-    }
+    })
   }
 
   private def parameterListSignature(func: IASTNode): String = {

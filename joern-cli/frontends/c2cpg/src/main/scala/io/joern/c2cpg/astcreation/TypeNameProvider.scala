@@ -330,7 +330,14 @@ trait TypeNameProvider { this: AstCreator =>
             if (top) NoQualifiers else Qualifiers(specifier.isConst, specifier.isVolatile, specifier.isRestrict)
           Some(joinedTypeParts(qualifiers.and(added).words :+ typeName :+ declarator))
         case typedef: ITypedef =>
-          renderedSignatureType(typedef.getType, declarator, qualifiers, top, depth + 1)
+          vectorSize(typedef) match {
+            // CDT gives a vector typedef its element type; the vector is another type
+            case Some(size) =>
+              renderedSignatureType(typedef.getType, "", qualifiers, top, depth + 1).map { element =>
+                joinedTypeParts(Seq(element, s"__attribute__((vector_size($size)))", declarator))
+              }
+            case None => renderedSignatureType(typedef.getType, declarator, qualifiers, top, depth + 1)
+          }
         case qualified: IQualifierType =>
           val restrict = qualified match {
             case cQualifier: ICQualifierType => cQualifier.isRestrict
@@ -369,10 +376,49 @@ trait TypeNameProvider { this: AstCreator =>
             .forBasicType(basic)
             .orElse(safeCdtCall(ASTTypeUtil.getType(basic, false)).map(compactTypeText).filter(isNameText))
             .map(leaf)
-        case parameter: ICPPTemplateParameter => Option(parameter.getName).filter(_.nonEmpty).map(leaf)
+        case parameter: ICPPTemplateParameter => templateParameterName(parameter).map(leaf)
         case binding: IBinding                => typeBindingName(binding, depth).map(leaf)
         case _                                => None
       }
+  }
+
+  private val VectorAttributes = Set("vector_size", "__vector_size__")
+
+  /** The size a GCC vector typedef gives its type (`typedef long long v2di __attribute__((vector_size(16)))`), as the
+    * declaration writes it.
+    */
+  private def vectorSize(typedef: ITypedef): Option[String] = {
+    val nodes = typedef match {
+      case internal: ICPPInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case internal: ICInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case _ => Seq.empty
+    }
+    nodes.iterator
+      .flatMap { node =>
+        val declarator = Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(4).collectFirst {
+          case declarator: IASTDeclarator => declarator
+        }
+        val specifier = declarator.map(_.getParent).collect { case declaration: IASTSimpleDeclaration =>
+          declaration.getDeclSpecifier
+        }
+        (declarator.toSeq ++ specifier.toSeq).iterator
+          .collect { case owner: IASTAttributeOwner => owner }
+          .flatMap(owner => safeCdtCall(owner.getAttributeSpecifiers.toSeq).getOrElse(Seq.empty))
+          .collect { case list: IASTAttributeList => list }
+          .flatMap(_.getAttributes)
+          .find(attribute => VectorAttributes.contains(String.valueOf(attribute.getName)))
+          .flatMap(attribute => Option(attribute.getArgumentClause))
+          .map(argument => compactTypeText(tokenText(argument)))
+          .filter(_.nonEmpty)
+      }
+      .nextOption()
+  }
+
+  private def tokenText(token: IASTToken): String = token match {
+    case list: IASTTokenList => list.getTokens.map(tokenText).mkString(" ")
+    case single              => String.valueOf(single.getTokenCharImage)
   }
 
   @scala.annotation.tailrec
@@ -413,7 +459,7 @@ trait TypeNameProvider { this: AstCreator =>
   private def typeBindingName(binding: IBinding, depth: Int): Option[String] = {
     val ownName = binding match {
       case instance: ICPPTemplateInstance =>
-        templateArgumentsName(instance.getTemplateArguments, depth, templateParameters(instance)).map(
+        templateArgumentsName(instanceArguments(instance), depth, templateParameters(instance)).map(
           instance.getName + _
         )
       case partial: ICPPClassTemplatePartialSpecialization =>
@@ -442,6 +488,41 @@ trait TypeNameProvider { this: AstCreator =>
     safeCdtCall(instance.getSpecializedBinding)
       .collect { case template: ICPPTemplateDefinition => template.getTemplateParameters }
       .getOrElse(Array.empty)
+
+  /** An instance's template arguments as a declaration writes them: the trailing arguments equal to their parameters'
+    * defaults are left out, as GCC and Clang write them (`std.map<int,int>`, `std.__cxx11.basic_string<char>`). CDT
+    * fills in every default, so a name that writes them grows with each level of nesting (`map<int, int>` writes `int`
+    * four times, and the count more than doubles with each level of nesting). The instance stays the same: a default
+    * depends only on the arguments before it.
+    */
+  private def instanceArguments(instance: ICPPTemplateInstance): Array[ICPPTemplateArgument] = {
+    val arguments                      = instance.getTemplateArguments
+    val parameters                     = templateParameters(instance)
+    lazy val context                   = safeCdtCall(new InstantiationContext(instance.getTemplateParameterMap))
+    def isDefault(index: Int): Boolean = parameters.lift(index).exists { parameter =>
+      !parameter.isParameterPack && safeCdtCall(parameter.getDefaultValue).exists { default =>
+        context.exists { instantiation =>
+          safeCdtCall(CPPTemplates.instantiateArguments(Array(default), instantiation, false))
+            .flatMap(_.headOption)
+            .exists(_.isSameValue(arguments(index)))
+        }
+      }
+    }
+    val kept = Iterator.iterate(arguments.length)(_ - 1).takeWhile(_ > 0).find(count => !isDefault(count - 1))
+    arguments.take(kept.getOrElse(0))
+  }
+
+  /** A template parameter as a signature writes it. A function template's own parameters are written by their position,
+    * `T0`, `T1`: [temp.over.link] makes two declarations of a function template one function where they differ only in
+    * their parameters' names (`template <typename T> int tw(T)` and `template <typename U> int tw(U)` in two files), so
+    * a name that writes them would give it one name per declaration. A class template's parameters keep their names,
+    * which its definition gives all of its members.
+    */
+  private def templateParameterName(parameter: ICPPTemplateParameter): Option[String] =
+    safeCdtCall(parameter.getOwner) match {
+      case Some(_: ICPPFunctionTemplate) => Some(s"T${parameter.getParameterPosition}")
+      case _                             => Option(parameter.getName).filter(_.nonEmpty)
+    }
 
   /** A non-type template argument whose value is a number, as a name of the instance writes it: the number where the
     * parameter's type is fixed (`Fixed<1>`), else the number with its type, `(T)N` (`Val<(int)0>`, `Val<(bool)0>`,
@@ -484,13 +565,14 @@ trait TypeNameProvider { this: AstCreator =>
         renderedSignatureType(argument.getTypeValue, "", NoQualifiers, top = false, depth + 1)
       } else {
         templateValueArgument(argument, parameters.lift(index))
-          // a template's own non-type parameter, by its name (`Data<N>`)
+          // a template's own non-type parameter, as `templateParameterName` writes it (`Data<N>`)
           .orElse(
             safeCdtCall(argument.getNonTypeEvaluation)
               .collect { case evaluation: EvalBinding =>
                 evaluation.getBinding
               }
-              .collect { case parameter: ICPPTemplateNonTypeParameter => parameter.getName }
+              .collect { case parameter: ICPPTemplateNonTypeParameter => parameter }
+              .flatMap(templateParameterName)
           )
           .orElse(safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
           .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))

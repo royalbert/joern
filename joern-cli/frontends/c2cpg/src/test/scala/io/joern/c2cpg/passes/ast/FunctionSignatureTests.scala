@@ -92,13 +92,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be three methods, and each call links to the template it instantiates" in {
       cpg.method.nameExact("g").fullName.sorted.l shouldBe List(
-        "g:void(T,Box<T*>)",
-        "g:void(T,Box<T>)",
-        "g:void(T,Box<U>)"
+        "g:void(T0,Box<T0*>)",
+        "g:void(T0,Box<T0>)",
+        "g:void(T0,Box<T1>)"
       )
       cpg.call.nameExact("g").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
-        "g(1, x)" -> List("g:void(T,Box<T>)"),
-        "g(1, y)" -> List("g:void(T,Box<U>)")
+        "g(1, x)" -> List("g:void(T0,Box<T0>)"),
+        "g(1, y)" -> List("g:void(T0,Box<T1>)")
       )
     }
   }
@@ -386,7 +386,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
           "It.It:void(const Tlv*,const Tlv*)" -> List(false),
           "Url.Url:void(const char*)"         -> List(false),
           "Copy.from:int(const Buf<N>&)"      -> List(false),
-          "Box.take2:int(Box<U>&)"            -> List(false)
+          "Box.take2:int(Box<T0>&)"           -> List(false)
         )
     }
   }
@@ -519,8 +519,8 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         |void use(std::string s) { put(s); }
         |""".stripMargin)
 
-    "be named by the instance with all its template arguments, and the call links to it" in {
-      val fullName = "put:void(std.__cxx11.basic_string<char,std.char_traits<char>,std.allocator<char>>)"
+    "be named by the instance, without the arguments equal to their defaults, and the call links to it" in {
+      val fullName = "put:void(std.__cxx11.basic_string<char>)"
       cpg.method.nameExact("put").fullName.l shouldBe List(fullName)
       cpg.call.nameExact("put").callee.fullName.l shouldBe List(fullName)
     }
@@ -551,19 +551,96 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     val cpg = code("""
         |template <auto V> struct Val { decltype(V) v; };
         |template <int N> struct Fixed { int v[N + 1]; };
+        |enum E { A, B };
+        |template <E e> struct En { int v; };
+        |template <typename T, T v> struct Ic { T w; };
         |void f(Val<0> p) {}
         |void f(Val<(int *)nullptr> p) {}
         |void f(Val<0u> p) {}
+        |void f(Val<false> p) {}
+        |void f(Val<B> p) {}
         |void h(Fixed<4> p) {}
+        |void h(En<B> p) {}
+        |void h(Ic<int, 1> p) {}
         |""".stripMargin)
 
-    "be different methods, each argument written with its type where the parameter is auto" in {
+    "be different methods, each argument written with its type where the parameter's type is not fixed" in {
       cpg.method.nameExact("f", "h").fullName.sorted.l shouldBe List(
+        "f:void(Val<(E)1>)",
+        "f:void(Val<(bool)0>)",
         "f:void(Val<(int)0>)",
         "f:void(Val<(int*)0>)",
         "f:void(Val<(unsigned int)0>)",
-        "h:void(Fixed<4>)"
+        "h:void(En<1>)",
+        "h:void(Fixed<4>)",
+        "h:void(Ic<int,(int)1>)"
       )
     }
   }
+
+  "A function declared with a typedef of void as its parameter list" should {
+    val cpg = code("typedef void VOID;\nint f(VOID);\nstruct S { int m(VOID) const; };\n", "h.hpp")
+      .moreCode("#include \"h.hpp\"\nint f(void) { return 1; }\nint S::m() const { return 2; }\n", "a.cpp")
+      .moreCode("#include \"h.hpp\"\nint use(const S& s) { return f() + s.m(); }\n", "b.cpp")
+
+    "be one method, which the calls link to" in {
+      cpg.method.nameExact("f", "m").isExternal(false).fullName.sorted.l shouldBe List("S.m:int()<const>", "f:int()")
+      cpg.call.nameExact("f", "m").callee.filename.l shouldBe List("a.cpp", "a.cpp")
+    }
+  }
+
+  "Overloads on a GCC vector type and its element type" should {
+    val cpg = code("""
+        |typedef long long v2di __attribute__((__vector_size__(16)));
+        |typedef long long i64;
+        |int f(v2di x) { return 1; }
+        |int f(long long x) { return 2; }
+        |int f(const v2di* x) { return 3; }
+        |int use(v2di v, i64 w) { return f(v) + f(w); }
+        |""".stripMargin)
+
+    "be different methods, the vector written with its attribute" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "f:int(const long long __attribute__((vector_size(16)))*)",
+        "f:int(long long __attribute__((vector_size(16))))",
+        "f:int(long long)"
+      )
+      // CDT reads the vector typedef as its element type, so it resolves both calls to the first overload
+      cpg.call.codeExact("f(v)").callee.lineNumber.l shouldBe List(4)
+    }
+  }
+
+  "Instances of class templates with default template arguments" should {
+    val cpg = code("""
+        |template <class T> struct less {};
+        |template <class T> struct allocator {};
+        |template <class A, class B> struct pair {};
+        |template <class K, class V, class C = less<K>, class Al = allocator<pair<const K, V>>> struct map {};
+        |template <class T, int N = 4, bool B = true> struct Arr {};
+        |void f(map<int, map<int, map<int, int>>> m) {}
+        |void g(map<int, int, less<long>> m) {}
+        |void h(Arr<int> a, Arr<int, 5> b, Arr<int, 4, false> c) {}
+        |void use(map<int, map<int, map<int, int>>>& m, map<int, int, less<long>>& n, Arr<int>& a, Arr<int, 5>& b) { f(m); g(n); h(a, b, Arr<int, 4, false>()); }
+        |""".stripMargin)
+
+    "leave out the arguments equal to their defaults, and the calls link" in {
+      cpg.method.nameExact("f", "g", "h").fullName.sorted.l shouldBe List(
+        "f:void(map<int,map<int,map<int,int>>>)",
+        "g:void(map<int,int,less<long>>)",
+        "h:void(Arr<int>,Arr<int,5>,Arr<int,4,0>)"
+      )
+      cpg.call.nameExact("f", "g", "h").callee.isExternal.l shouldBe List(false, false, false)
+    }
+  }
+
+  "A function template whose parameter is named otherwise in its declaration and its definition" should {
+    val cpg = code("template <typename T> int tw(T t);\nint use() { return tw(1); }\n", "a.cpp")
+      .moreCode("template <typename U> int tw(U u) { return 1; }\ntemplate int tw<int>(int);\n", "b.cpp")
+
+    "be one method, written with its template parameters by position, which the call links to" in {
+      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(T0)")
+      cpg.call.nameExact("tw").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
 }
