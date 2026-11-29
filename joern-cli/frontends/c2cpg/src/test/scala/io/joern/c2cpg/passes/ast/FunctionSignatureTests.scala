@@ -795,6 +795,21 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "A function with a deduced return declared where its definition is not seen" should {
+    val cpg = code("auto mk();\nauto mk2(int a);\nauto none();\n", "h.hpp")
+      .moreCode("#include \"h.hpp\"\nauto mk() { return 1; }\nlong mk2(long a) { return a; }\n", "a.cpp")
+      .moreCode("#include \"h.hpp\"\nvoid use() { mk(); mk2(1); none(); }\n", "b.cpp")
+
+    "be named as its one definition, while an overload or a missing definition keeps its own method" in {
+      cpg.method.nameExact("mk", "mk2", "none").isExternal(false).fullName.sorted.l shouldBe List(
+        "mk2:ANY(int)",
+        "mk2:long(long)",
+        "mk:int()",
+        "none:ANY()"
+      )
+    }
+  }
+
   "A parameter of function type, and a call of an operator template" should {
     val cpg = code("""
         |void g2(void cb(int));
