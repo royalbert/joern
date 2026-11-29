@@ -556,6 +556,16 @@ trait TypeNameProvider { this: AstCreator =>
       case _ => true
     }
 
+  /** `templateValueArgument` of the argument at `index` of an instance of a template of `parameters`. The values after
+    * the last parameter are values of a pack (`template <auto... Vs>`), which share its parameter.
+    */
+  protected def templateValueArgument(
+    argument: ICPPTemplateArgument,
+    parameters: Array[ICPPTemplateParameter],
+    index: Int
+  ): Option[String] =
+    templateValueArgument(argument, parameters.lift(index).orElse(parameters.lastOption.filter(_.isParameterPack)))
+
   private def templateArgumentsName(
     arguments: Array[ICPPTemplateArgument],
     depth: Int,
@@ -565,7 +575,7 @@ trait TypeNameProvider { this: AstCreator =>
       if (argument.isTypeValue) {
         renderedSignatureType(argument.getTypeValue, "", NoQualifiers, top = false, depth + 1)
       } else {
-        templateValueArgument(argument, parameters.lift(index))
+        templateValueArgument(argument, parameters, index)
           // a template's own non-type parameter, as `templateParameterName` writes it (`Data<N>`)
           .orElse(
             safeCdtCall(argument.getNonTypeEvaluation)

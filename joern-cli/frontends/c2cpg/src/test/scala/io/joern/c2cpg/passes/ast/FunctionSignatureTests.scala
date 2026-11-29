@@ -666,4 +666,23 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Overloads on instances of a template with a value pack whose values share a number" should {
+    val cpg = code("""
+        |template <auto... Vs> struct L {};
+        |void f(L<0, 'a'> p) {}
+        |void f(L<0, 97> p) {}
+        |void f(L<0, true> p) {}
+        |void f(L<0, 1> p) {}
+        |""".stripMargin)
+
+    "be methods of names of their own, each value written with its type" in {
+      cpg.method.nameExact("f").isExternal(false).fullName.sorted.l shouldBe List(
+        "f:void(L<(int)0,(bool)1>)",
+        "f:void(L<(int)0,(char)97>)",
+        "f:void(L<(int)0,(int)1>)",
+        "f:void(L<(int)0,(int)97>)"
+      )
+    }
+  }
+
 }
