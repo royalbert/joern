@@ -124,6 +124,10 @@ trait AstCreatorHelper { this: AstCreator =>
     accumulator.registerMethodDefinition(fullName)
   }
 
+  protected def registerOverrideSignature(fullName: String, signature: String): Unit = {
+    accumulator.registerOverrideSignature(fullName, signature)
+  }
+
   /** Wraps a call into Eclipse CDT's type/binding/evaluation resolution.
     *
     * In case of unresolved includes etc. this may fail throwing an unrecoverable exception. Additionally, CDT's heavily

@@ -513,7 +513,7 @@ trait AstForExpressionsCreator { this: AstCreator =>
     * call of `put` on a `Box<int>` calls `Box<T>::put`, named `Box.put:void(const T&)`, as a call of a function
     * template's instance is named as the template. `None` for any other function.
     */
-  private def templateMember(function: ICPPFunction, depth: Int = 0): Option[ICPPFunction] = function match {
+  protected def templateMember(function: ICPPFunction, depth: Int = 0): Option[ICPPFunction] = function match {
     // an instance of a member template of a class template instance (`c.take(d)` with `Box<int>& c`) calls the class
     // template's member template; an instance of any other function template is named from its template elsewhere
     case instance: ICPPTemplateInstance if depth < 8 =>

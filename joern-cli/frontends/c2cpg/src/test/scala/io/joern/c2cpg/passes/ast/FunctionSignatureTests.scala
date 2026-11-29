@@ -973,6 +973,20 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "A virtual call whose override is in a class derived from a class template instance" should {
+    val cpg = code("""
+        |template <typename T> struct Box { virtual int v(T t) { return 0; } virtual int w(T t) const; };
+        |struct D : Box<int> { int v(int t) override { return 1; } int w(int t) const override; };
+        |int D::w(int t) const { return 2; }
+        |int use(Box<int>* p) { return p->v(1) + p->w(2); }
+        |""".stripMargin)
+
+    "reach the override" in {
+      cpg.call.nameExact("v").callee.fullName.sorted.l shouldBe List("Box.v:int(T)", "D.v:int(int)")
+      cpg.call.nameExact("w").callee.fullName.sorted.l should contain("D.w:int(int)<const>")
+    }
+  }
+
   "Overloaded function templates whose parameter types name a class template's parameter or a class T0" should {
     val cpg = code("""
         |template <typename T0> struct S {

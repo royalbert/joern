@@ -43,8 +43,15 @@ object FunctionDeclNodePass {
 
 }
 
-class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo], config: Config)
-    extends CpgPass(cpg) {
+class FunctionDeclNodePass private[c2cpg] (
+  cpg: Cpg,
+  methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo],
+  config: Config,
+  overrideSignatures: Seq[(String, String)]
+) extends CpgPass(cpg) {
+
+  def this(cpg: Cpg, methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo], config: Config) =
+    this(cpg, methodDeclarations, config, Seq.empty)
 
   import FunctionDeclNodePass.*
 
@@ -53,6 +60,7 @@ class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDec
   override def run(dstGraph: DiffGraphBuilder): Unit = {
     stubMethods(dstGraph)
     createMissingCppBindings(dstGraph)
+    createOverrideBindings(dstGraph)
     createMissingCppMethodAstEdges(dstGraph)
   }
 
@@ -121,6 +129,24 @@ class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDec
     } {
       // create new binding at proper typeDecl
       val functionBinding = NewBinding().name(method.name).methodFullName(method.fullName).signature(method.signature)
+      dstGraph.addNode(functionBinding)
+      dstGraph.addEdge(parentTypeDecl, functionBinding, EdgeTypes.BINDS)
+      dstGraph.addEdge(functionBinding, method, EdgeTypes.REF)
+    }
+  }
+
+  /** A binding, in an override's class, under the signature of the member of a class template instance it overrides
+    * (`v` and `int(T)` for `D.v:int(int)` in `struct D : Box<int>`), through which a virtual call named by that member
+    * finds the override.
+    */
+  private def createOverrideBindings(dstGraph: DiffGraphBuilder): Unit = {
+    for {
+      (fullName, signature) <- overrideSignatures
+      method                <- cpg.method.fullNameExact(fullName).isExternal(false).headOption
+      parentTypeDecl        <- parentTypeDeclForMethod(method)
+      if !parentTypeDecl.bindsOut.exists(binding => binding.name == method.name && binding.signature == signature)
+    } {
+      val functionBinding = NewBinding().name(method.name).methodFullName(method.fullName).signature(signature)
       dstGraph.addNode(functionBinding)
       dstGraph.addEdge(parentTypeDecl, functionBinding, EdgeTypes.BINDS)
       dstGraph.addEdge(functionBinding, method, EdgeTypes.REF)

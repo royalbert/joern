@@ -38,6 +38,10 @@ object AstCreationPass {
     methodDefinitions: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty,
     headerIncludes: mutable.LinkedHashMap[String, HeaderFileParserLanguage] = mutable.LinkedHashMap.empty
   ) {
+
+    /** Each method's full name, with the signature of an overridden method it is bound under besides its own. */
+    private[c2cpg] val overrideSignatures: mutable.LinkedHashSet[(String, String)] = mutable.LinkedHashSet.empty
+
     def registerType(typeName: String): Unit = usedTypes.add(typeName)
 
     def registerMethodDeclaration(fullName: String, methodInfo: FunctionDeclNodePass.MethodInfo): Unit = {
@@ -50,6 +54,9 @@ object AstCreationPass {
     private[c2cpg] val virtualBases: mutable.ArrayBuffer[(NewTypeDecl, String)] = mutable.ArrayBuffer.empty
 
     private[c2cpg] def registerVirtualBases(bases: Iterable[(NewTypeDecl, String)]): Unit = virtualBases ++= bases
+
+    private[c2cpg] def registerOverrideSignature(fullName: String, signature: String): Unit =
+      overrideSignatures.add(fullName -> signature)
 
     /** Updates the parser language information for a header file.
       *
@@ -78,6 +85,7 @@ object AstCreationPass {
       other.methodDeclarations.foreach { case (k, v) => methodDeclarations.getOrElseUpdate(k, v) }
       methodDefinitions ++= other.methodDefinitions
       virtualBases ++= other.virtualBases
+      overrideSignatures ++= other.overrideSignatures
       other.headerIncludes.foreach { case (path, lang) => updateHeaderFileParserLanguage(path, lang) }
     }
   }
@@ -117,6 +125,8 @@ class AstCreationPass(
     })
 
   def headerIncludes(): Map[String, HeaderFileParserLanguage] = _finalAccumulator.headerIncludes.toMap
+
+  private[c2cpg] def overrideSignatures(): Seq[(String, String)] = _finalAccumulator.overrideSignatures.toSeq
 
   override def createAccumulator(): Accumulator = Accumulator()
 
