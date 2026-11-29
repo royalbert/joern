@@ -113,7 +113,7 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
         )
         commandObjects.flatMap(_.defines()) shouldBe Set(
           ("SOMEDEFA", "With spaces, quotes and \\-es."),
-          ("SOMEDEFB", "\"With spaces, quotes and \\-es.\""),
+          ("SOMEDEFB", "With spaces, quotes and \\-es."),
           ("SOMEDEFC", "1")
         )
         commandObjects.flatMap(_.includes()) shouldBe Set("/usr/include", "./include", "/home/user/project/includes")
@@ -136,6 +136,54 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
 
         val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
         commandObjects.flatMap(_.defines()) shouldBe Set(("PROMPT", "\"=> \""), ("PAIR", "a=b"), ("EMPTY", ""))
+      }
+    }
+  }
+
+  "Reading defines from a command" should {
+    "keep an unquoted value, a one-letter name and `-D NAME` written as two words" in {
+      val content =
+        """
+          |[
+          |  { "directory": "/home/user/build",
+          |    "command": "/usr/bin/cc -DSZ=16 -DX=2 -D NAME='a b' -DFLAG -c t.c",
+          |    "file": "t.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
+        commandObjects.toList
+          .flatMap(_.defines()) shouldBe List(("SZ", "16"), ("X", "2"), ("NAME", "a b"), ("FLAG", "1"))
+      }
+    }
+  }
+
+  "A define from the command of a compilation database" should {
+    "keep the statements and the array extent that use it" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        val code =
+          """
+            |int foo(int);
+            |int f(void) {
+            |  int b = 1;
+            |  foo(b + SZ);
+            |  char buf[SZ];
+            |  return buf[0];
+            |}
+            |""".stripMargin
+        Files.writeString(dir / "t.c", code)
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}", "command": "gcc -DSZ=16 -DFLAG=1 -c t.c -o t.o", "file": "t.c" } ]"""
+            .replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath(dir.toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        cpg.call.nameExact("foo").argument.code.l shouldBe List("b + SZ")
+        cpg.local.nameExact("buf").typeFullName.l shouldBe List("char[16]")
       }
     }
   }

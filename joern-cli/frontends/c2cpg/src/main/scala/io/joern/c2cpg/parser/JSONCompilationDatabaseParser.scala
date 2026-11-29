@@ -15,23 +15,6 @@ object JSONCompilationDatabaseParser {
 
   private val logger = LoggerFactory.getLogger(getClass)
 
-  /** {{{
-    * 1) -D: Matches the -D flag, which is the key prefix for defining macros.
-    * 2) ([A-Za-z_][A-Za-z0-9_]+): Matches a valid macro name (which must start with a letter or underscore and can be followed by letters, numbers, or underscores).
-    * 3) (=(\\*".*"))?: Optionally matches = followed by either:
-    *  a) A quoted string: Allows for strings in quotes.
-    *  b) Any char sequence (.*") closed with a quote.
-    * }}}
-    */
-  private val defineInCommandPattern = """-D([A-Za-z_][A-Za-z0-9_]+)(=(\\*".*"))?""".r
-
-  /** {{{
-    * 1) -I: Matches the -I flag, which indicates an include directory.
-    * 2) (\S+): Matches one or more non-whitespace characters, which represent the path of the directory.
-    * }}}
-    */
-  private val includeInCommandPattern = """-I(\S+)""".r
-
   def parse(compileCommandsJson: String, problems: ProblemSink = ProblemSink.LogOnly): Option[CompilationDatabase] = {
     try {
       val jsonContent       = IOUtils.readEntireFile(Paths.get(compileCommandsJson))
@@ -53,12 +36,12 @@ object JSONCompilationDatabaseParser {
     }
   }
 
-  private def safeArguments(obj: Value): mutable.LinkedHashSet[String] = {
-    if (hasKey(obj, "arguments"))
-      obj("arguments").arrOpt
-        .map(arr => mutable.LinkedHashSet.from(arr).map(_.str))
-        .getOrElse(mutable.LinkedHashSet.empty)
-    else mutable.LinkedHashSet.empty
+  /** The arguments in order. A set would merge repeated tokens, and a flag such as `-I` may be repeated, each time
+    * followed by its own directory.
+    */
+  private def safeArguments(obj: Value): Seq[String] = {
+    if (hasKey(obj, "arguments")) obj("arguments").arrOpt.map(_.map(_.str).toSeq).getOrElse(Seq.empty)
+    else Seq.empty
   }
 
   private def safeCommand(obj: Value): mutable.LinkedHashSet[String] = {
@@ -72,9 +55,53 @@ object JSONCompilationDatabaseParser {
 
   case class CompilationDatabase(commands: mutable.LinkedHashSet[CommandObject])
 
+  /** Splits a command line the way a POSIX shell does: words are separated by unquoted whitespace, single quotes keep
+    * everything literally, double quotes keep everything but a backslash before `"`, `\\`, `$` or a backquote, and an
+    * unquoted backslash keeps the next character. The `command` field of a compilation database is a shell-escaped
+    * string.
+    */
+  def splitCommand(command: String): Seq[String] = {
+    val words   = mutable.ArrayBuffer.empty[String]
+    val current = new StringBuilder
+    var inWord  = false
+    var pos     = 0
+    while (pos < command.length) {
+      command(pos) match {
+        case char if char.isWhitespace =>
+          if (inWord) { words += current.result(); current.clear(); inWord = false }
+        case '\'' =>
+          inWord = true
+          val end  = command.indexOf('\'', pos + 1)
+          val stop = if (end < 0) command.length else end
+          current.append(command.substring(pos + 1, stop))
+          pos = stop
+        case '"' =>
+          inWord = true
+          pos += 1
+          while (pos < command.length && command(pos) != '"') {
+            if (command(pos) == '\\' && pos + 1 < command.length && "\"\\$`".contains(command(pos + 1))) {
+              pos += 1
+            }
+            current.append(command(pos))
+            pos += 1
+          }
+        case '\\' if pos + 1 < command.length =>
+          inWord = true
+          pos += 1
+          current.append(command(pos))
+        case char =>
+          inWord = true
+          current.append(char)
+      }
+      pos += 1
+    }
+    if (inWord) words += current.result()
+    words.toSeq
+  }
+
   case class CommandObject(
     directory: String,
-    arguments: mutable.LinkedHashSet[String],
+    arguments: Seq[String],
     command: mutable.LinkedHashSet[String],
     file: String
   ) {
@@ -84,35 +111,36 @@ object JSONCompilationDatabaseParser {
       */
     def compiledFile(): String = SourceFiles.toAbsolutePath(file, directory)
 
-    def includes(): mutable.LinkedHashSet[String] = {
-      val includesFromArguments = arguments.filter(a => a.startsWith("-I")).map(pathFromInclude)
-      val includesFromCommand   = command.flatMap { cmd =>
-        val includes = includeInCommandPattern.findAllIn(cmd).toList
-        includes.map(pathFromInclude)
+    /** The compiler's arguments: `arguments` when present, otherwise `command` split as a shell would split it. */
+    def tokens(): Seq[String] = if (arguments.nonEmpty) arguments else command.toSeq.flatMap(splitCommand)
+
+    def includes(): mutable.LinkedHashSet[String] =
+      mutable.LinkedHashSet.from(tokens().filter(_.startsWith("-I")).map(_.stripPrefix("-I")))
+
+    /** The values of `flag`, written either as two tokens (`-I dir`) or as one (`-Idir`). */
+    private def valuesOf(flag: String): Seq[String] = {
+      val values = mutable.ArrayBuffer.empty[String]
+      val it     = tokens().iterator
+      while (it.hasNext) {
+        val token = it.next()
+        if (token == flag) { if (it.hasNext) values += it.next() }
+        else if (token.startsWith(flag)) values += token.stripPrefix(flag)
       }
-      includesFromArguments ++ includesFromCommand
+      values.filter(_.nonEmpty).toSeq
     }
 
-    private def pathFromInclude(include: String): String = include.stripPrefix("-I")
-
-    def defines(): mutable.LinkedHashSet[(String, String)] = {
-      val definesFromArguments = arguments.filter(a => a.startsWith("-D")).map(nameValuePairFromDefine)
-      val definesFromCommand   = command.flatMap { cmd =>
-        val defines = defineInCommandPattern.findAllIn(cmd).toList
-        defines.map(nameValuePairFromDefine)
-      }
-      definesFromArguments ++ definesFromCommand
-    }
+    /** The defines of `-DNAME`, `-DNAME=VALUE` and `-D NAME[=VALUE]`, in order. */
+    def defines(): mutable.LinkedHashSet[(String, String)] =
+      mutable.LinkedHashSet.from(valuesOf("-D").map(nameValuePairFromDefine))
 
     private def nameValuePairFromDefine(define: String): (String, String) = {
-      val s = define.stripPrefix("-D")
-      if (s.contains("=")) {
+      if (define.contains("=")) {
         // Only the first `=` separates name from value: a value may itself contain `=`, or be empty.
-        val split = s.split("=", 2)
+        val split = define.split("=", 2)
         (split.head, split(1))
       } else {
         // Like `-DNAME` for GCC and Clang, which is equivalent to `-DNAME=1`.
-        (s, "1")
+        (define, "1")
       }
     }
   }
