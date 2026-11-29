@@ -114,8 +114,18 @@ object JSONCompilationDatabaseParser {
     /** The compiler's arguments: `arguments` when present, otherwise `command` split as a shell would split it. */
     def tokens(): Seq[String] = if (arguments.nonEmpty) arguments else command.toSeq.flatMap(splitCommand)
 
-    def includes(): mutable.LinkedHashSet[String] =
-      mutable.LinkedHashSet.from(tokens().filter(_.startsWith("-I")).map(_.stripPrefix("-I")))
+    /** The directories of `-I` (`-I dir` and `-Idir`), in order, as absolute paths. */
+    def includes(): mutable.LinkedHashSet[String] = directoriesOf("-I")
+
+    /** A relative directory is relative to the entry's `directory`, the working directory of the compilation. */
+    private def directoriesOf(flag: String): mutable.LinkedHashSet[String] = {
+      val dirs = mutable.LinkedHashSet.empty[String]
+      valuesOf(flag).foreach { dir =>
+        val path = Paths.get(dir)
+        dirs += (if (path.isAbsolute) path else Paths.get(directory).toAbsolutePath.resolve(path)).normalize().toString
+      }
+      dirs
+    }
 
     /** The values of `flag`, written either as two tokens (`-I dir`) or as one (`-Idir`). */
     private def valuesOf(flag: String): Seq[String] = {

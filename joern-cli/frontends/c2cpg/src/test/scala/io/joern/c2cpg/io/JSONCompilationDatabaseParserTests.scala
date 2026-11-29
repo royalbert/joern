@@ -116,7 +116,11 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
           ("SOMEDEFB", "With spaces, quotes and \\-es."),
           ("SOMEDEFC", "1")
         )
-        commandObjects.flatMap(_.includes()) shouldBe Set("/usr/include", "./include", "/home/user/project/includes")
+        commandObjects.flatMap(_.includes()) shouldBe Set(
+          Paths.get("/usr/include").toString,
+          Paths.get("/home/user/llvm/build/include").toString,
+          Paths.get("/home/user/project/includes").toString
+        )
       }
     }
   }
@@ -136,6 +140,30 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
 
         val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
         commandObjects.flatMap(_.defines()) shouldBe Set(("PROMPT", "\"=> \""), ("PAIR", "a=b"), ("EMPTY", ""))
+      }
+    }
+  }
+
+  "Reading include directories" should {
+    "take `-I dir` as well as `-Idir`, and resolve a relative directory against the entry's directory" in {
+      val content =
+        """
+          |[
+          |  { "directory": "/home/user/build",
+          |    "arguments": ["/usr/bin/cc", "-I", "inc", "-Ijoined", "-I", "/abs/inc", "-I", "../up", "-c", "file.c"],
+          |    "file": "file.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
+        commandObjects.toList.flatMap(_.includes()) shouldBe List(
+          Paths.get("/home/user/build/inc").toString,
+          Paths.get("/home/user/build/joined").toString,
+          Paths.get("/abs/inc").toString,
+          Paths.get("/home/user/up").toString
+        )
       }
     }
   }
