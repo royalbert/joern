@@ -158,6 +158,34 @@ object JSONCompilationDatabaseParser {
     directory.startsWith("\\\\") || (directory.length >= 3 && directory(0).isLetter && directory(1) == ':' &&
       (directory(2) == '\\' || directory(2) == '/'))
 
+  /** Whether `path` starts at a root on some host: `/`, `\\`, a drive letter or a UNC prefix. */
+  def isRooted(path: String): Boolean =
+    path.startsWith("/") || path.startsWith("\\") || (path.length >= 2 && path(0).isLetter && path(1) == ':')
+
+  /** `path` with `.` and `..` components removed, written with `\\` when `windows` and with `/` otherwise. A `..` above
+    * the root is dropped, as at the root of a file system.
+    */
+  def normalizePath(path: String, windows: Boolean): String = {
+    val sep          = if (windows) "\\" else "/"
+    val spelled      = if (windows) path.replace('/', '\\') else path
+    val (root, rest) =
+      if (windows && spelled.startsWith("\\\\")) {
+        val parts = spelled.drop(2).split("\\\\", -1)
+        (s"\\\\${parts.take(2).mkString("\\")}\\", parts.drop(2).mkString("\\"))
+      } else if (spelled.length >= 2 && spelled(0).isLetter && spelled(1) == ':') {
+        val rooted = spelled.length > 2 && (spelled(2) == '\\' || spelled(2) == '/')
+        (spelled.take(2) + (if (rooted) sep else ""), spelled.drop(if (rooted) 3 else 2))
+      } else if (spelled.startsWith(sep)) (sep, spelled.dropWhile(_ == sep.head))
+      else ("", spelled)
+    val kept = mutable.ArrayBuffer.empty[String]
+    rest.split(java.util.regex.Pattern.quote(sep)).filter(part => part.nonEmpty && part != ".").foreach {
+      case ".." if kept.nonEmpty && kept.last != ".." => kept.remove(kept.size - 1)
+      case ".." if root.nonEmpty                      =>
+      case part                                       => kept += part
+    }
+    root + kept.mkString(sep)
+  }
+
   case class CommandObject(
     directory: String,
     arguments: Seq[String],
@@ -188,13 +216,21 @@ object JSONCompilationDatabaseParser {
     def quoteIncludes(): mutable.LinkedHashSet[String] = directoriesOf("-iquote")
 
     /** A relative directory is relative to the entry's `directory`, the working directory of the compilation. */
-    private def directoriesOf(flag: String): mutable.LinkedHashSet[String] = {
-      val dirs = mutable.LinkedHashSet.empty[String]
-      valuesOf(flag).foreach { dir =>
-        val path = Paths.get(dir)
-        dirs += (if (path.isAbsolute) path else Paths.get(directory).toAbsolutePath.resolve(path)).normalize().toString
-      }
-      dirs
+    private def directoriesOf(flag: String): mutable.LinkedHashSet[String] =
+      mutable.LinkedHashSet.from(valuesOf(flag).map(resolveDirectory))
+
+    /** The directory `dir` names, as the entry spells paths.
+      *
+      * A database names paths of the host that wrote it, so they are joined and normalized as strings in that spelling
+      * (`\\` for an entry written on Windows, `/` otherwise) rather than by the analyzing host's `Path`: the same entry
+      * then gives the same directory on every host. Only a `directory` that is itself relative depends on the analyzing
+      * host, since it names a place relative to that host's working directory.
+      */
+    private def resolveDirectory(dir: String): String = {
+      val windows = isWindowsEntry(directory)
+      if (isRooted(dir)) normalizePath(dir, windows)
+      else if (isRooted(directory)) normalizePath(s"$directory${if (windows) "\\" else "/"}$dir", windows)
+      else Paths.get(directory).toAbsolutePath.resolve(dir).normalize().toString
     }
 
     /** The values of `flag`, written either as two tokens (`-I dir`) or as one (`-Idir`). */

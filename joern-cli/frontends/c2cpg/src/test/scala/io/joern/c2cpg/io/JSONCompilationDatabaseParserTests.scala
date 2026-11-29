@@ -117,9 +117,9 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
           ("SOMEDEFC", "1")
         )
         commandObjects.flatMap(_.includes()) shouldBe Set(
-          Paths.get("/usr/include").toString,
-          Paths.get("/home/user/llvm/build/include").toString,
-          Paths.get("/home/user/project/includes").toString
+          "/usr/include",
+          "/home/user/llvm/build/include",
+          "/home/user/project/includes"
         )
       }
     }
@@ -159,10 +159,34 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
 
         val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
         commandObjects.toList.flatMap(_.includes()) shouldBe List(
-          Paths.get("/home/user/build/inc").toString,
-          Paths.get("/home/user/build/joined").toString,
-          Paths.get("/abs/inc").toString,
-          Paths.get("/home/user/up").toString
+          "/home/user/build/inc",
+          "/home/user/build/joined",
+          "/abs/inc",
+          "/home/user/up"
+        )
+      }
+    }
+  }
+
+  "Reading the include directories of an entry written on Windows" should {
+    "resolve them in its own spelling, the same on every host" in {
+      val content =
+        """
+          |[
+          |  { "directory": "C:\\src\\build",
+          |    "arguments": ["cl", "-Iinclude", "-I..\\shared", "-IC:/sdk/inc", "-I", "\\\\server\\share\\inc", "-c", "a.c"],
+          |    "file": "a.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val command = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands.head
+        command.includes().toList shouldBe List(
+          "C:\\src\\build\\include",
+          "C:\\src\\shared",
+          "C:\\sdk\\inc",
+          "\\\\server\\share\\inc"
         )
       }
     }
