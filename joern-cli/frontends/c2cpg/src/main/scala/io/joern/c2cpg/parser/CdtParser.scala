@@ -159,11 +159,12 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
     parse(file, language, accumulator).map(t => preprocessorStatements(t)).getOrElse(Iterable.empty)
   }
 
-  private def createScannerInfo(file: Path): ScannerInfo = {
-    val additionalIncludes = if (FileDefaults.hasCppFileExtension(file.toString)) {
-      parserConfig.systemIncludePathsCPP
-    } else {
-      parserConfig.systemIncludePathsC
+  // The system include paths are those of the language the file is parsed as, which for a header its name does not
+  // give: a `.h` header that C++ files include is parsed as C++, and needs the C++ library's headers.
+  private def createScannerInfo(file: Path, language: ILanguage): ScannerInfo = {
+    val additionalIncludes = language match {
+      case _: GPPLanguage => parserConfig.systemIncludePathsCPP
+      case _              => parserConfig.systemIncludePathsC
     }
     val fileSpecificDefines  = parserConfig.definedSymbolsPerFile.getOrElse(file.toString, Map.empty)
     val fileSpecificIncludes = parserConfig.includesPerFile.getOrElse(file.toString, mutable.LinkedHashSet.empty)
@@ -202,7 +203,7 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
   ): ParseResult = {
     val relativeFilePath    = SourceFiles.toRelativePath(file.toString, config.inputPath)
     val fileContentProvider = new CustomFileContentProvider(headerFileFinder, file.toString, accumulator)
-    val scannerInfo         = createScannerInfo(file)
+    val scannerInfo         = createScannerInfo(file, lang)
     safeParseInternal(fileContent, scannerInfo, fileContentProvider, lang, relativeFilePath)
   }
 
