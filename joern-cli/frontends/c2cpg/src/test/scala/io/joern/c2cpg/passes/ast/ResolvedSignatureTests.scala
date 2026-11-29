@@ -25,6 +25,30 @@ class ResolvedSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       )
     }
   }
+
+  "A reference to a function that returns a typedef" should {
+    val cCpg = code(
+      """
+        |typedef unsigned int uid_t;
+        |uid_t get_uid(void) { return 0; }
+        |void use(void) { uid_t (*fp)(void) = get_uid; }
+        |""".stripMargin,
+      "c.c"
+    )
+    val cppCpg = code("""
+        |typedef unsigned int uid_t;
+        |uid_t get_uid() { return 0; }
+        |void use() { uid_t (*fp)() = get_uid; }
+        |""".stripMargin)
+
+    "have the type of its method's return, in C and in C++" in {
+      List(cCpg, cppCpg).foreach { cpg =>
+        val List(returnType) = cpg.method.nameExact("get_uid").methodReturn.typeFullName.l
+        returnType shouldBe "unsigned int"
+        cpg.method.nameExact("use").ast.isMethodRef.typeFullName.l shouldBe List(returnType)
+      }
+    }
+  }
 }
 
 class ResolvedSignatureReturnTests extends C2CpgSuite(FileDefaults.CppExt) {

@@ -150,10 +150,12 @@ trait AstForPrimitivesCreator { this: AstCreator =>
       case b: ICPPInternalBinding => b.getDeclarations.find(_.isInstanceOf[IASTFunctionDeclarator])
       case null                   => None
     }
-    val typeFullName = definition.map(_.getParent) match {
-      case Some(d: IASTFunctionDefinition) => Some(typeForDeclSpecifier(d.getDeclSpecifier))
-      case Some(d: IASTSimpleDeclaration)  => Some(typeForDeclSpecifier(d.getDeclSpecifier))
-      case _                               => None
+    // the return type as the function's METHOD_RETURN has it, which may resolve a typedef the declaration spells
+    val typeFullName = definition.collect {
+      case declarator: IASTFunctionDeclarator if declarator.getParent.isInstanceOf[IASTFunctionDefinition] =>
+        returnType(declarator)
+      case declarator: IASTFunctionDeclarator if declarator.getParent.isInstanceOf[IASTSimpleDeclaration] =>
+        returnType(declarator)
     }
     (definition.map(fullName), typeFullName)
   }
