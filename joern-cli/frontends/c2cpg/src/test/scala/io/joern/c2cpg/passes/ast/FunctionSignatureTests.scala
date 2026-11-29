@@ -598,6 +598,100 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "An explicit specialization of a member function template whose parameter depends on the template argument" should {
+    val cpg = code("""
+        |struct Stamp { int seconds; };
+        |template <int K> struct TypeFor;
+        |template <> struct TypeFor<1> { typedef Stamp Type; };
+        |struct Info { template <int K> void get(typename TypeFor<K>::Type& value) const; };
+        |template <> void Info::get<1>(Stamp& value) const { value.seconds = 1; }
+        |void use(Info info, Stamp stamp) { info.get<1>(stamp); }
+        |""".stripMargin)
+
+    "be named with its template argument, and the call links to it" in {
+      cpg.call.nameExact("get").l.map(call => call.methodFullName -> call.callee.fullName.l) shouldBe List(
+        "Info.get<1>:void(Stamp&)<const>" -> List("Info.get<1>:void(Stamp&)<const>")
+      )
+    }
+  }
+
+  "Explicit specializations of a member function template" should {
+    val cpg = code("""
+        |struct C {
+        |  bool a;
+        |  bool b;
+        |  template <int K> bool is() const;
+        |};
+        |template <> inline bool C::is<0>() const { return a; }
+        |template <> inline bool C::is<1>() const { return b; }
+        |void use(C c) { c.is<0>(); c.is<1>(); }
+        |""".stripMargin)
+
+    "be named with their template arguments, and each call links to its own" in {
+      cpg.method.nameExact("is").fullName.sorted.l shouldBe List(
+        "C.is:bool()<const>",
+        "C.is<0>:bool()<const>",
+        "C.is<1>:bool()<const>"
+      )
+      cpg.call.nameExact("is").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "c.is<0>()" -> List("C.is<0>:bool()<const>"),
+        "c.is<1>()" -> List("C.is<1>:bool()<const>")
+      )
+    }
+  }
+
+  "Explicit specializations of a function template" should {
+    val cpg = code("""
+        |template <int K> int k();
+        |template <> int k<0>() { return 0; }
+        |template <> int k<1>() { return 1; }
+        |template <typename T> void put(T v) {}
+        |template <> void put<int>(int v) {}
+        |void use() { k<0>(); k<1>(); put(1); put(1L); }
+        |""".stripMargin)
+
+    "be named with their template arguments, and a call links to the specialization it calls" in {
+      cpg.method.nameExact("k", "put").fullName.sorted.l shouldBe List(
+        "k:int()",
+        "k<0>:int()",
+        "k<1>:int()",
+        "put:void(@T0)",
+        "put<int>:void(int)"
+      )
+      cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "k<0>()"  -> List("k<0>:int()"),
+        "k<1>()"  -> List("k<1>:int()"),
+        "put(1)"  -> List("put<int>:void(int)"),
+        "put(1L)" -> List("put:void(@T0)")
+      )
+    }
+  }
+
+  "Members of explicit and partial specializations of a class template" should {
+    val cpg = code("""
+        |template <typename T> struct A { void f() {} };
+        |template <> struct A<int> { void f() {} };
+        |template <typename T> struct A<T*> { void f() {} };
+        |template <> void A<char>::f() {}
+        |void use(A<int>& a, A<long>& b, A<int*>& c, A<char>& d) { a.f(); b.f(); c.f(); d.f(); }
+        |""".stripMargin)
+
+    "be named by the specialization, and each call links to the member it calls" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "A.f:void()",
+        "A<T*>.f:void()",
+        "A<char>.f:void()",
+        "A<int>.f:void()"
+      )
+      cpg.call.nameExact("f").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "a.f()" -> List("A<int>.f:void()"),
+        "b.f()" -> List("A.f:void()"),
+        "c.f()" -> List("A<T*>.f:void()"),
+        "d.f()" -> List("A<char>.f:void()")
+      )
+    }
+  }
+
   "A parameter of function type, and a call of an operator template" should {
     val cpg = code("""
         |void g2(void cb(int));

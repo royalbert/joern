@@ -296,6 +296,10 @@ trait TypeNameProvider { this: AstCreator =>
 
   private val ElaboratedKeywords = Set("struct", "class", "union", "enum", "typename")
 
+  /** The template arguments of a class or function specialization as a signature writes them, e.g. `<int,3>`. */
+  protected def signatureTemplateArguments(arguments: Array[ICPPTemplateArgument]): Option[String] =
+    safeCdtCall(templateArgumentsName(arguments, 0)).flatten
+
   private final case class Qualifiers(const: Boolean, volatile: Boolean, restrict: Boolean) {
     def and(other: Qualifiers): Qualifiers =
       Qualifiers(const || other.const, volatile || other.volatile, restrict || other.restrict)

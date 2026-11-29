@@ -56,17 +56,44 @@ class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDec
     createMissingCppMethodAstEdges(dstGraph)
   }
 
-  private def nameAndSignature(method: Method): String = s".${method.name}:${method.signature}"
+  /** The full name of the type a C++ method's full name puts it in: `T` for `T.name:signature`, and for an explicit
+    * specialization of a member function template, `T.name<arguments>:signature`.
+    */
+  private def ownerFullName(method: Method): Option[String] = {
+    val signatureSuffix = s":${method.signature}"
+    val nameSuffix      = s".${method.name}"
+    Option
+      .when(method.signature.nonEmpty && method.fullName.endsWith(signatureSuffix)) {
+        method.fullName.stripSuffix(signatureSuffix)
+      }
+      .flatMap { qualifiedName =>
+        Seq(qualifiedName, withoutTrailingTemplateArguments(qualifiedName)).find(_.endsWith(nameSuffix))
+      }
+      .map(_.stripSuffix(nameSuffix))
+  }
+
+  private def withoutTrailingTemplateArguments(name: String): String = {
+    if (!name.endsWith(">")) name
+    else {
+      val opening = name.indices.reverse
+        .scanLeft((0, -1)) { case ((nesting, _), index) =>
+          name(index) match {
+            case '>' => (nesting + 1, index)
+            case '<' => (nesting - 1, index)
+            case _   => (nesting, index)
+          }
+        }
+        .collectFirst { case (0, index) if index >= 0 => index }
+      opening.map(name.substring(0, _)).getOrElse(name)
+    }
+  }
 
   private def parentTypeDeclForMethod(method: Method): Option[TypeDecl] = {
-    val typeDeclFullName = method.fullName.substring(0, method.fullName.indexOf(nameAndSignature(method)))
-    cpg.typeDecl.fullNameExact(typeDeclFullName).headOption
+    ownerFullName(method).flatMap(typeDeclFullName => cpg.typeDecl.fullNameExact(typeDeclFullName).headOption)
   }
 
   private def isCppMethod(method: Method): Boolean = {
-    !method.name.startsWith(io.joern.x2cpg.Defines.ClosurePrefix) &&
-    method.signature.nonEmpty &&
-    method.fullName.endsWith(nameAndSignature(method))
+    !method.name.startsWith(io.joern.x2cpg.Defines.ClosurePrefix) && ownerFullName(method).isDefined
   }
 
   private def createMissingCppMethodAstEdges(dstGraph: DiffGraphBuilder): Unit = {
