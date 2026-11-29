@@ -188,6 +188,35 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
     }
   }
 
+  "Reading a command written on Windows" should {
+    "split it by the Windows rules, which keep its backslashes" in {
+      val content =
+        """
+          |[
+          |  { "directory": "C:\\src",
+          |    "command": "C:\\tools\\clang.exe -IC:\\src\\include -DCFG=C:\\cfg\\a.h -D\"NAME=a b\" \"-IC:\\Program Files\\sdk\" -DQ=\\\"x\\\" -c a.c",
+          |    "file": "a.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val command = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands.head
+        command.tokens() shouldBe List(
+          "C:\\tools\\clang.exe",
+          "-IC:\\src\\include",
+          "-DCFG=C:\\cfg\\a.h",
+          "-DNAME=a b",
+          "-IC:\\Program Files\\sdk",
+          "-DQ=\"x\"",
+          "-c",
+          "a.c"
+        )
+        command.defines().toList shouldBe List(("CFG", "C:\\cfg\\a.h"), ("NAME", "a b"), ("Q", "\"x\""))
+      }
+    }
+  }
+
   "A define from the command of a compilation database" should {
     "keep the statements and the array extent that use it" in {
       FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>

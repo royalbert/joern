@@ -99,6 +99,65 @@ object JSONCompilationDatabaseParser {
     words.toSeq
   }
 
+  /** Splits a command line by the rules of the Windows C runtime, which `cl` and `clang-cl` are given their arguments
+    * by and which LLVM's `cl::TokenizeWindowsCommandLine` implements: words are separated by unquoted whitespace, a
+    * double quote starts or ends a quoted part (and `""` inside one is a literal quote), and backslashes are literal
+    * except before a double quote, where each pair is one backslash and an odd one left over makes the quote literal.
+    * So `-IC:\src\include` keeps its backslashes.
+    */
+  def splitWindowsCommand(command: String): Seq[String] = {
+    val words   = mutable.ArrayBuffer.empty[String]
+    val current = new StringBuilder
+    var inWord  = false
+    var quoted  = false
+    var pos     = 0
+    while (pos < command.length) {
+      command(pos) match {
+        case char if char.isWhitespace && !quoted =>
+          if (inWord) { words += current.result(); current.clear(); inWord = false }
+          pos += 1
+        case '\\' =>
+          inWord = true
+          var end = pos
+          while (end < command.length && command(end) == '\\') end += 1
+          val count = end - pos
+          if (end < command.length && command(end) == '"') {
+            current.append("\\" * (count / 2))
+            if (count % 2 == 1) { current.append('"'); pos = end + 1 }
+            else pos = end
+          } else {
+            current.append("\\" * count)
+            pos = end
+          }
+        case '"' =>
+          inWord = true
+          if (quoted && pos + 1 < command.length && command(pos + 1) == '"') {
+            current.append('"')
+            pos += 2
+          } else {
+            quoted = !quoted
+            pos += 1
+          }
+        case char =>
+          inWord = true
+          current.append(char)
+          pos += 1
+      }
+    }
+    if (inWord) words += current.result()
+    words.toSeq
+  }
+
+  /** Whether a compilation database entry was written on Windows: its `directory` is a drive-letter or UNC path.
+    *
+    * Clang's JSON compilation database splits `command` with the Windows rules when clang itself runs on Windows
+    * (`unescapeCommandLine`, `#ifdef _WIN32`), so one database reads differently on two hosts. The entry's own
+    * `directory` says where it was written, so this reads the same database the same way on every host.
+    */
+  def isWindowsEntry(directory: String): Boolean =
+    directory.startsWith("\\\\") || (directory.length >= 3 && directory(0).isLetter && directory(1) == ':' &&
+      (directory(2) == '\\' || directory(2) == '/'))
+
   case class CommandObject(
     directory: String,
     arguments: Seq[String],
@@ -111,8 +170,13 @@ object JSONCompilationDatabaseParser {
       */
     def compiledFile(): String = SourceFiles.toAbsolutePath(file, directory)
 
-    /** The compiler's arguments: `arguments` when present, otherwise `command` split as a shell would split it. */
-    def tokens(): Seq[String] = if (arguments.nonEmpty) arguments else command.toSeq.flatMap(splitCommand)
+    /** The compiler's arguments: `arguments` when present, as clang prefers it, otherwise `command`, split by the
+      * Windows rules for an entry written on Windows and as a POSIX shell splits it otherwise.
+      */
+    def tokens(): Seq[String] =
+      if (arguments.nonEmpty) arguments
+      else if (isWindowsEntry(directory)) command.toSeq.flatMap(splitWindowsCommand)
+      else command.toSeq.flatMap(splitCommand)
 
     /** The directories of `-I` (`-I dir` and `-Idir`), in order, as absolute paths. */
     def includes(): mutable.LinkedHashSet[String] = directoriesOf("-I")
