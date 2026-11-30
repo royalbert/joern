@@ -207,7 +207,7 @@ trait AstForTypesCreator { this: AstCreator =>
   protected def astForInitializer(declarator: IASTDeclarator, init: IASTInitializer): Ast = {
     val name = ASTStringUtil.getSimpleName(declarator.getName)
     val tpe  = registerType(
-      scope.lookupVariable(name).map(_._2.takeWhile(isValidFullNameChar)).getOrElse(typeFor(declarator))
+      scope.lookupVariable(name).map(variable => typeNameWithoutDeclarator(variable._2)).getOrElse(typeFor(declarator))
     )
     val constructorCallName = tpe.split("\\.").lastOption.getOrElse(tpe)
     val initCode            = code(init).stripPrefix("{").stripSuffix("}").stripPrefix("(").stripSuffix(")")
@@ -257,7 +257,9 @@ trait AstForTypesCreator { this: AstCreator =>
     val leftAst = astForNode(declarator.getName)
 
     val name = ASTStringUtil.getSimpleName(declarator.getName)
-    val tpe  = registerType(scope.lookupVariable(name).map(_._2.takeWhile(isValidFullNameChar)).getOrElse(Defines.Any))
+    val tpe  = registerType(
+      scope.lookupVariable(name).map(variable => typeNameWithoutDeclarator(variable._2)).getOrElse(Defines.Any)
+    )
     val constructorCallName = tpe.split("\\.").lastOption.getOrElse(tpe)
     val constructor         = calledConstructorName(declarator)
     val signature           = constructor.map(_._2).getOrElse(s"${Defines.Void}()")

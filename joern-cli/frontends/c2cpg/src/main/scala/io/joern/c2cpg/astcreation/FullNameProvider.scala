@@ -13,6 +13,7 @@ import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{CPPVisitor, EvalB
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.Try
 
 object FullNameProvider {
@@ -579,7 +580,13 @@ trait FullNameProvider { this: AstCreator =>
     * that definition's own qualified name, which the prefix replaces, and the prefix is the definition's as its
     * declarator gives it. `None` for any other function.
     */
-  private def localScopePrefix(function: ICPPFunction): Option[(String, Int)] = {
+  private def localScopePrefix(function: ICPPFunction): Option[(String, Int)] =
+    safeCdtCall(function.getOwner).collect { case owner: ICPPClassType => owner }.flatMap(localScope(_, 1))
+
+  /** The function a class is local to, as `localScopePrefix` writes it, and the number of classes from `classType` up
+    * to that function, counting `classType` as `depth`; `None` for a class not inside a function.
+    */
+  private def localScope(classType: ICPPClassType, depth: Int): Option[(String, Int)] = {
     def prefix(name: String, parameters: Seq[IType], varargs: Boolean): String = {
       val written =
         parameters.map(parameter => signatureTypeName(parameter).getOrElse(cleanType(safeGetType(parameter))))
@@ -619,7 +626,49 @@ trait FullNameProvider { this: AstCreator =>
         case Some(owner: ICPPClassType) if depth < 16 => enclosing(owner, depth + 1)
         case _                                        => None
       }
-    safeCdtCall(function.getOwner).collect { case owner: ICPPClassType => owner }.flatMap(enclosing(_, 1))
+    enclosing(classType, depth)
+  }
+
+  private val localClassNameCache = mutable.HashMap.empty[ICPPClassType, Option[String]]
+
+  /** The full name of a C++ local class: the function it is local to, with its parameter types, then the classes from
+    * the outermost one in that function down to it (`a().L`, `a().L.M`), as its members' full names start (`a().L.m`).
+    * CDT's qualified name of a local class starts at the class, so that two local classes of one name in two functions
+    * shared one name. Every use of the class is written with this name: its type decl and `<clinit>`, its variables,
+    * temporaries, pointers, `this`, qualified uses (`L::M`) and the signatures it is a parameter of. Each name is
+    * recorded so that `cleanType` leaves it as it is. `None` for a class that is not local to a function.
+    */
+  protected def localClassName(classType: ICPPClassType): Option[String] = classType match {
+    // a template template parameter, a closure, an unnamed class and a type that depends on a template parameter
+    // are not classes the function declares
+    case _: (ICPPTemplateParameter | CPPClosureType | ICPPUnknownBinding) => None
+    case _ if Option(classType.getName).forall(_.isEmpty)                 => None
+    case _ if localClassNamesInProgress.contains(classType)               => None
+    case _                                                                =>
+      localClassNameCache.get(classType) match {
+        case Some(known) => known
+        case None        =>
+          localClassNamesInProgress.add(classType)
+          val name =
+            try {
+              localScope(classType, 1).map { case (prefix, classes) =>
+                s"$prefix.${qualifiedNameSegments(classType).takeRight(classes).mkString(".")}"
+              }
+            } finally { localClassNamesInProgress.remove(classType) }
+          name.foreach(registerLocalClassName)
+          localClassNameCache.put(classType, name)
+          name
+      }
+  }
+
+  // a local class of a function whose parameters name it (an instance of a function template) is named by CDT's name
+  // there, so that its name does not hold itself
+  private val localClassNamesInProgress = mutable.HashSet.empty[ICPPClassType]
+
+  /** CDT's qualified name of a type's binding, with a local class named by `localClassName`. */
+  protected def typeQualifiedName(binding: ICPPBinding): String = binding match {
+    case classType: ICPPClassType => localClassName(classType).getOrElse(binding.getQualifiedName.mkString("."))
+    case _                        => binding.getQualifiedName.mkString(".")
   }
 
   /** The name of the class a member function is named by, where its members are other functions than the template's: a
@@ -990,37 +1039,37 @@ trait FullNameProvider { this: AstCreator =>
         }
       case typeSpecifier: IASTNamedTypeSpecifier =>
         safeGetBinding(typeSpecifier.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case namespace: ICPPASTNamespaceDefinition =>
         safeGetBinding(namespace.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case compType: IASTCompositeTypeSpecifier =>
         safeGetBinding(compType.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case enumSpecifier: IASTEnumerationSpecifier =>
         safeGetBinding(enumSpecifier.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case e: IASTElaboratedTypeSpecifier =>
         safeGetBinding(e.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case e: IASTDeclarator =>
         safeGetBinding(e.getName) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case e: ICPPASTAliasDeclaration =>
         safeGetBinding(e.getAlias) match {
-          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(b.getQualifiedName.mkString("."))
+          case Some(b: ICPPBinding) if b.getName.nonEmpty => Option(typeQualifiedName(b))
           case _                                          => None
         }
       case _ => None

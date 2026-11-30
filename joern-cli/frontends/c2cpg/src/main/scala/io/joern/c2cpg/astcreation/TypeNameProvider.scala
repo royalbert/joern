@@ -11,6 +11,8 @@ import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.*
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.nowarn
+import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.Try
 
 object TypeNameProvider {
@@ -116,8 +118,26 @@ trait TypeNameProvider { this: AstCreator =>
     if (tpeString.isEmpty) Defines.Any else cleanType(tpeString)
   }
 
+  /** The full names `localClassName` has given local classes in this file, which `cleanType` leaves as they are. */
+  private val localClassFullNames = mutable.LinkedHashSet.empty[String]
+
+  protected def registerLocalClassName(name: String): Unit = localClassFullNames.add(name)
+
+  /** Normalizes a type name. A local class's full name in it (`f(const char*).L`) is kept as it is: it holds a
+    * parameter list as a signature writes it, which the normalization would rewrite (`f(constchar*).L`).
+    */
   protected def cleanType(rawType: String): String = {
     if (rawType == Defines.Any) return rawType
+    val locals = localClassFullNames.iterator.filter(rawType.contains).toList.sortBy(-_.length)
+    if (locals.isEmpty) { cleanTypeText(rawType) }
+    else {
+      val masks  = locals.zipWithIndex.map { case (name, index) => name -> s"__c2cpgLocalClass${index}__" }
+      val masked = masks.foldLeft(rawType) { case (text, (name, mask)) => text.replace(name, mask) }
+      masks.foldLeft(cleanTypeText(masked)) { case (text, (name, mask)) => text.replace(mask, name) }
+    }
+  }
+
+  private def cleanTypeText(rawType: String): String = {
     val normalizedTpe = BasicTypeNames.normalize(StringUtils.normalizeSpace(rawType.stripSuffix(" ()")))
     val tpe           =
       if (!ReservedKeywordsAtTypesSet.exists(normalizedTpe.contains)) normalizedTpe
@@ -156,7 +176,40 @@ trait TypeNameProvider { this: AstCreator =>
     safeCdtCall(safeGetType(expr.getExpressionType)).getOrElse(Defines.Any)
   }
 
-  private def safeGetTypeInternal(tpe: IType): String = {
+  private def safeGetTypeInternal(tpe: IType): String = withLocalClassName(tpe, safeGetTypeText(tpe))
+
+  /** `rendered`, a type name of `tpe`, with the local class `tpe` is built on (through pointers, references, arrays and
+    * qualifiers) named by its full name: CDT writes a local class by its own name only.
+    */
+  protected def withLocalClassName(tpe: IType, rendered: String): String = {
+    @tailrec
+    def base(of: IType): IType = of match {
+      case pointer: IPointerType        => base(pointer.getType)
+      case array: IArrayType            => base(array.getType)
+      case reference: ICPPReferenceType => base(reference.getType)
+      case qualified: IQualifierType    => base(qualified.getType)
+      case other                        => other
+    }
+    safeCdtCall(base(tpe))
+      .collect { case classType: ICPPClassType => classType }
+      .flatMap { classType =>
+        localClassName(classType).map { name =>
+          val cdtName = classType.getQualifiedName.mkString(".")
+          if (rendered.startsWith(name) || !rendered.startsWith(cdtName)) rendered
+          else s"$name${rendered.substring(cdtName.length)}"
+        }
+      }
+      .getOrElse(rendered)
+  }
+
+  /** A type name without its declarator part (`*`, `&`, `[2]`), and a local class's full name kept whole. */
+  protected def typeNameWithoutDeclarator(tpe: String): String =
+    localClassFullNames.filter(tpe.startsWith).maxByOption(_.length) match {
+      case Some(local) => local + tpe.substring(local.length).takeWhile(isValidFullNameChar)
+      case None        => tpe.takeWhile(isValidFullNameChar)
+    }
+
+  private def safeGetTypeText(tpe: IType): String = {
     val tpeString = tpe match {
       case _: CPPClosureType                       => Defines.Function
       case templateType: ICPPTemplateTypeParameter => templateType.getName
@@ -801,11 +854,16 @@ trait TypeNameProvider { this: AstCreator =>
         case Some(owner: IType) =>
           renderedSignatureType(owner, "", NoQualifiers, top = false, depth + 1).map(ownerName => s"$ownerName.$name")
         case _ =>
-          val namespaces = binding match {
-            case cpp: ICPPBinding => safeCdtCall(cpp.getQualifiedName.toSeq.init).getOrElse(Seq.empty)
-            case _                => Seq.empty
+          binding match {
+            // a local class, by the function it is local to
+            case local: ICPPClassType if localClassName(local).isDefined => localClassName(local)
+            case _                                                       =>
+              val namespaces = binding match {
+                case cpp: ICPPBinding => safeCdtCall(cpp.getQualifiedName.toSeq.init).getOrElse(Seq.empty)
+                case _                => Seq.empty
+              }
+              Some((namespaces.filter(_.nonEmpty) :+ name).mkString("."))
           }
-          Some((namespaces.filter(_.nonEmpty) :+ name).mkString("."))
       }
     }
   }
@@ -1287,7 +1345,20 @@ trait TypeNameProvider { this: AstCreator =>
       case d: IASTSimpleDeclaration         => typeForDeclSpecifier(d.getDeclSpecifier)
       case _                                => getNodeSignature(node)
     }
-    cleanType(tpeString)
+    val cleaned = cleanType(tpeString)
+    nodeTypeOf(node).fold(cleaned)(withLocalClassName(_, cleaned))
+  }
+
+  /** CDT's type of a declarator's or a name's variable, or of an expression, for `withLocalClassName`. */
+  private def nodeTypeOf(node: IASTNode): Option[IType] = {
+    def variableType(name: IASTName): Option[IType] =
+      safeGetBinding(name).collect { case variable: IVariable => variable }.flatMap(found => safeCdtCall(found.getType))
+    node match {
+      case declarator: IASTDeclarator => Option(declarator.getName).flatMap(variableType)
+      case name: IASTName             => variableType(name)
+      case expression: IASTExpression => safeCdtCall(expression.getExpressionType)
+      case _                          => None
+    }
   }
 
   private def typeForIASTName(name: IASTName): String = {
@@ -1297,7 +1368,7 @@ trait TypeNameProvider { this: AstCreator =>
           case f: IFunctionType =>
             safeGetType(f.getReturnType)
           case c: ICPPBinding =>
-            c.getQualifiedName.mkString(".")
+            typeQualifiedName(c)
           case other => safeGetType(other)
         }
       case _ => safeGetNodeType(name)
@@ -1506,7 +1577,7 @@ trait TypeNameProvider { this: AstCreator =>
       // its toString is the debug rendering `Alias -> aliasedType` rather than a type name.
       case Some(alias: ICPPAliasTemplateInstance) => safeGetType(alias.getType)
       case Some(spec: ICPPSpecialization)         => spec.toString
-      case Some(n: ICPPBinding)                   => n.getQualifiedName.mkString(".")
+      case Some(n: ICPPBinding)                   => typeQualifiedName(n)
       case Some(other: IBinding)                  => other.toString
       case _ if s.getName != null                 => ASTStringUtil.getQualifiedName(s.getName)
       case _                                      => s.getRawSignature

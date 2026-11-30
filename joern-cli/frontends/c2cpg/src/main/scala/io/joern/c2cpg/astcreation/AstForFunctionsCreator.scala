@@ -443,7 +443,7 @@ trait AstForFunctionsCreator { this: AstCreator =>
       case _                 => None
     }
     boundClassType
-      .flatMap(classType => safeCdtCall(classType.getQualifiedName.mkString(".")))
+      .flatMap(classType => safeCdtCall(typeQualifiedName(classType)))
       .map(qualifiedName => stripTemplateTags(replaceQualifiedNameSeparator(qualifiedName)))
   }
 
@@ -606,7 +606,7 @@ trait AstForFunctionsCreator { this: AstCreator =>
       case cppFunc: ICPPASTFunctionDefinition if !modifierFor(cppFunc).exists(_.modifierType == ModifierTypes.STATIC) =>
         val maybeOwner = safeGetBinding(cppFunc.getDeclarator.getName) match {
           case Some(o: ICPPBinding) if o.getOwner.isInstanceOf[CPPClassType] =>
-            Some(o.getOwner.asInstanceOf[CPPClassType].getQualifiedName.mkString("."))
+            Some(typeQualifiedName(o.getOwner.asInstanceOf[CPPClassType]))
           case Some(o: ICPPBinding) if o.getOwner.isInstanceOf[CPPEnumeration] =>
             Some(o.getOwner.asInstanceOf[CPPEnumeration].getQualifiedName.mkString("."))
           case Some(o: ICPPBinding) if o.getOwner.isInstanceOf[CPPStructuredBindingComposite] =>
