@@ -342,4 +342,60 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
       }
     }
   }
+
+  "A quoted include with a compilation database's `-iquote`, `-I` and `-isystem` directories" should {
+    "be searched in the includer's directory, then `-iquote`, `-I`, `-isystem`, and only then looked up by name" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        // h<n>.h is held by every place from the n-th of the search on; only the by-name lookup finds h5.h
+        val places = List("src" -> "SRC", "quote" -> "QUOTE", "inc" -> "INC", "sys" -> "SYS")
+        (1 to 4).foreach { header =>
+          places.drop(header - 1).foreach { case (place, tag) =>
+            val path = dir / place / s"h$header.h"
+            path.createWithParentsIfNotExists(createParents = true)
+            Files.writeString(path, s"#define H${header}_$tag 1\n")
+          }
+        }
+        val byName = dir / "src" / "other" / "h5.h"
+        byName.createWithParentsIfNotExists(createParents = true)
+        Files.writeString(byName, "#define H5_BY_NAME 1\n")
+        // an angle include skips the includer's directory and `-iquote`
+        Seq("src", "quote", "inc").foreach { place =>
+          Files.writeString(dir / place / "h6.h", s"#define H6_${place.toUpperCase} 1\n")
+        }
+        val src = dir / "src" / "main.c"
+        Files.writeString(
+          src,
+          """#include "h1.h"
+            |#include "h2.h"
+            |#include "h3.h"
+            |#include "h4.h"
+            |#include "h5.h"
+            |#include <h6.h>
+            |int main(void) {
+            |  return H1_SRC + H2_QUOTE + H3_INC + H4_SYS + H5_BY_NAME + H6_INC + H1_QUOTE + H2_INC + H6_SRC;
+            |}
+            |""".stripMargin
+        )
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}",
+             |    "arguments": ["cc", "-iquote", "quote", "-I", "inc", "-isystem", "sys", "-c", "src/main.c"],
+             |    "file": "src/main.c" } ]""".stripMargin.replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath((dir / "src").toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        // A macro the preprocessor expanded is a call; one it never saw stays an identifier.
+        cpg.call.name("H[0-9]_.*").name.sorted.l shouldBe List(
+          "H1_SRC",
+          "H2_QUOTE",
+          "H3_INC",
+          "H4_SYS",
+          "H5_BY_NAME",
+          "H6_INC"
+        )
+        cpg.identifier.name("H[0-9]_.*").name.sorted.l shouldBe List("H1_QUOTE", "H2_INC", "H6_SRC")
+      }
+    }
+  }
 }
