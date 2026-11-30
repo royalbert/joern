@@ -9,7 +9,7 @@ import org.eclipse.cdt.core.dom.ast.cpp.*
 import org.eclipse.cdt.internal.core.dom.parser.ASTQueries
 import org.eclipse.cdt.internal.core.dom.parser.c.{CASTFunctionDeclarator, CVariable}
 import org.eclipse.cdt.internal.core.dom.parser.cpp.*
-import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{EvalBinding, SemanticUtil}
+import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{CPPVisitor, EvalBinding, SemanticUtil}
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
@@ -278,7 +278,60 @@ trait FullNameProvider { this: AstCreator =>
     * signature returns `void`, for a template's deduced return type, and where CDT cannot name the type.
     */
   private def signatureReturnType(methodLike: MethodLike): Option[String] = {
-    functionBinding(methodLike).filterNot(_.isInstanceOf[ICPPConstructor]).flatMap {
+    functionBinding(methodLike)
+      .map(returnTypeOfBinding(methodLike, _))
+      .getOrElse(redefinitionReturnType(methodLike))
+  }
+
+  /** The type of a function definition that CDT reports as an invalid redefinition, as its own declarator gives it. CDT
+    * binds a function to its first definition in a unit and gives each further definition of it a problem binding
+    * (`CPPVisitor.createBinding`), as where a header defines an inline stub of a function that a source file defines
+    * again. Such a definition is named from its own declarator, its scope and its types, as the first one is from its
+    * binding, so that it gets the same name where it is the same function. It is not named as the first definition is,
+    * because CDT also reports as redefinitions functions that differ only in what its comparison leaves out (a vector
+    * type, a template head's constraint). `None` for any other function.
+    */
+  private def redefinitionType(methodLike: IASTNode): Option[ICPPFunctionType] = {
+    val declarator = methodLike match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+      case declarator: IASTFunctionDeclarator => Option(declarator)
+      case _                                  => None
+    }
+    declarator
+      .filter(found => Option(ASTQueries.findInnermostDeclarator(found)).exists(inner => isRedefinition(inner.getName)))
+      .flatMap(found => safeCdtCall(CPPVisitor.createType(found)))
+      .collect { case tpe: ICPPFunctionType => tpe }
+  }
+
+  private def isRedefinition(name: IASTName): Boolean = safeGetBinding(name).exists {
+    case problem: IProblemBinding => problem.getID == IProblemBinding.SEMANTIC_INVALID_REDEFINITION
+    case _                        => false
+  }
+
+  /** The return type of a redefinition's signature, as its declarator gives it; `None` for a constructor, destructor or
+    * conversion function, which declares none, and where CDT cannot name the type.
+    */
+  private def redefinitionReturnType(methodLike: MethodLike): Option[String] = {
+    val specifier = methodLike match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+      case declarator: IASTFunctionDeclarator =>
+        declarator.getParent match {
+          case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+          case simple: IASTSimpleDeclaration      => Option(simple.getDeclSpecifier)
+          case _                                  => None
+        }
+      case _ => None
+    }
+    val declaresNone = specifier.forall {
+      case simple: IASTSimpleDeclSpecifier => simple.getType == IASTSimpleDeclSpecifier.t_unspecified
+      case _                               => false
+    }
+    if (declaresNone) None
+    else redefinitionType(methodLike).flatMap(tpe => safeCdtCall(tpe.getReturnType)).flatMap(signatureTypeName)
+  }
+
+  private def returnTypeOfBinding(methodLike: MethodLike, binding: IFunction): Option[String] = {
+    Option(binding).filterNot(_.isInstanceOf[ICPPConstructor]).flatMap {
       case template: ICPPFunctionTemplate if hasDeducedReturnType(template) => None
       case _: ICPPMethod if isDestructor(methodLike)                        => None
       case function                                                         =>
@@ -427,6 +480,7 @@ trait FullNameProvider { this: AstCreator =>
   private def signatureParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
     functionBinding(func)
       .flatMap(function => safeCdtCall(function.getType.getParameterTypes.toSeq))
+      .orElse(redefinitionType(func).flatMap(tpe => safeCdtCall(tpe.getParameterTypes.toSeq)))
       .filter(_.size == count)
       .map(_.map(signatureTypeName))
       .getOrElse(Seq.empty)

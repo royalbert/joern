@@ -1161,4 +1161,45 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       )
     }
   }
+
+  "A function a header defines as an inline stub and its source defines again in the same namespace" should {
+    // CDT binds `v` to the header's stub, the first definition in the unit, and reports the source's definition as a
+    // redefinition
+    val cpg = code(
+      """#include "v.h"
+        |namespace N {
+        |void w(E e, __builtin_va_list a) { v(e, a); }
+        |void v(E e, __builtin_va_list a) {
+        |  struct Out { int put(int c) { return c; } };
+        |  Out o;
+        |  o.put(1);
+        |}
+        |}
+        |""".stripMargin,
+      "v.cpp"
+    ).moreCode("namespace N {\nenum E : unsigned char {};\ninline void v(E, __builtin_va_list) {}\n}\n", "v.h")
+
+    "name both definitions as one function, and link the call to the source's definition" in {
+      val signature = "void(N.E,char*(*)())"
+      cpg.method.nameExact("v").l.map(m => (m.fullName, m.filename)).sorted shouldBe List(
+        (s"N.v:$signature", "v.cpp"),
+        (s"N.v<duplicate>0:$signature", "v.h")
+      )
+      cpg.call.nameExact("v").callee.map(m => (m.filename, m.lineNumber)).l shouldBe List(("v.cpp", Some(4)))
+    }
+  }
+
+  "A namespaced function defined twice in one file" should {
+    val cpg = code(
+      "namespace N { inline void f(__builtin_va_list) {} }\nnamespace N { void f(__builtin_va_list a) { } }\n",
+      "a.cpp"
+    )
+
+    "give the second definition the first one's name and signature" in {
+      cpg.method.nameExact("f").l.sortBy(_.lineNumber).map(_.fullName) shouldBe List(
+        "N.f:void(char*(*)())",
+        "N.f<duplicate>0:void(char*(*)())"
+      )
+    }
+  }
 }
