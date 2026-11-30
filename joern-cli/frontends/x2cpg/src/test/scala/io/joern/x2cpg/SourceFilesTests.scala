@@ -456,4 +456,16 @@ class SourceFilesTests extends AnyWordSpec with Matchers with Inside {
     }
   }
 
+  "A directory walk for a suffix" should {
+    "select only files with that suffix in the same case" in {
+      FileUtil.usingTemporaryDirectory("sourceFilesSuffixCase") { dir =>
+        Seq("a.py", "B.PY", "c.java", "D.JAVA").foreach(name => Files.writeString(dir / name, "\n"))
+        def selected(ext: String): List[String] =
+          SourceFiles.determine(dir.toString, Set(ext)).map(path => Paths.get(path).getFileName.toString).sorted
+        selected(".py") shouldBe List("a.py")
+        selected(".java") shouldBe List("c.java")
+      }
+    }
+  }
+
 }
