@@ -32,6 +32,15 @@ object FileDefaults {
   // Windows spell them.
   private val CaseSensitiveCppExtensions: Set[String] = Set(".C", ".H")
 
+  /** Whether `filePath` ends with `extension`, by the same rule: exactly for `.C`, `.c`, `.H` and `.h`, ignoring case
+    * for every other suffix.
+    */
+  def hasExtension(filePath: String, extension: String): Boolean =
+    if (CaseSensitiveExtensions.contains(extension)) filePath.endsWith(extension)
+    else StringUtils.endsWithIgnoreCase(filePath, extension)
+
+  private val CaseSensitiveExtensions: Set[String] = CaseSensitiveCppExtensions ++ Set(CExt, CHeaderFileExtension)
+
   def hasCppFileExtension(filePath: String): Boolean =
     CaseSensitiveCppExtensions.exists(ext => filePath.endsWith(ext)) ||
       (CppFileExtensions -- CaseSensitiveCppExtensions).exists(ext => StringUtils.endsWithIgnoreCase(filePath, ext))
