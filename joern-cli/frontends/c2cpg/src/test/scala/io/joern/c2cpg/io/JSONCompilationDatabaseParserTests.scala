@@ -171,4 +171,21 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
       }
     }
   }
+
+  "A compilation database entry whose C++ suffix is spelled in another case" should {
+    "be parsed as C++, as `x.Cpp`" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        Files.writeString(dir / "x.Cpp", "class A {\n  void b();\n};\nvoid A::b() {}\n")
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}", "arguments": ["cl", "/c", "x.Cpp"], "file": "x.Cpp" } ]"""
+            .replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath(dir.toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        cpg.method.nameExact("b").fullName.l shouldBe List("A.b:void()")
+      }
+    }
+  }
 }
