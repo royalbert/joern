@@ -105,4 +105,27 @@ class PredefinedMacrosTests extends AnyWordSpec with Matchers {
         List("typedef __SIZE_TYPE__ size_type;")
     }
   }
+
+  "A header found by its name alone" should {
+    "be read with the data model's predefined macros" in {
+      FileUtil.usingTemporaryDirectory("predefinedMacros") { dir =>
+        val header = dir / "lib" / "cfg" / "model.h"
+        header.createWithParentsIfNotExists(createParents = true)
+        Files.writeString(header, "#if __SIZEOF_POINTER__ == 4\nint pointer_32;\n#else\nint pointer_64;\n#endif\n")
+        val source = dir / "src" / "x.c"
+        source.createWithParentsIfNotExists(createParents = true)
+        val code = "#include \"cfg/model.h\"\n"
+        Files.writeString(source, code)
+        val args   = Array(dir.toString, "--output", (dir / "cpg.bin").toString, "--data-model", "ilp32")
+        val config = X2Cpg.parseCommandLine(args, Main.cmdLineParser, Main.frontend.defaultConfig) match {
+          case Some(parsed: Config) => parsed
+          case _                    => fail("arguments not parsed")
+        }
+        val parser     = new CdtParser(config, new HeaderFileFinder(config), None)
+        val List(unit) = parser.parse(code, source, AstCreationPass.Accumulator()).toList
+        unit.getIncludeDirectives.toList.map(_.getPath) shouldBe List(header.toString)
+        unit.getDeclarations.toList.map(_.getRawSignature) shouldBe List("int pointer_32;")
+      }
+    }
+  }
 }
