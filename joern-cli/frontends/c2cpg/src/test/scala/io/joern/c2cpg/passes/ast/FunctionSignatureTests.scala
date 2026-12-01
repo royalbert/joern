@@ -717,14 +717,14 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>",
         "h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>",
         "h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>",
-        "sz:decltype(t.length())(@T0)<template<typename>>",
-        "sz:decltype(t.size())(@T0)<template<typename>>"
+        "sz:decltype(@p0.length())(@T0)<template<typename>>",
+        "sz:decltype(@p0.size())(@T0)<template<typename>>"
       )
       cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
         "h(1)"               -> List("h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>"),
         "h(1.0)"             -> List("h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>"),
-        "sz(v)"              -> List("sz:decltype(t.size())(@T0)<template<typename>>"),
-        "sz(w)"              -> List("sz:decltype(t.length())(@T0)<template<typename>>"),
+        "sz(v)"              -> List("sz:decltype(@p0.size())(@T0)<template<typename>>"),
+        "sz(w)"              -> List("sz:decltype(@p0.length())(@T0)<template<typename>>"),
         "g<int, 3>(v, 1, 2)" -> List(
           "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>"
         )
@@ -762,18 +762,18 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be different methods" in {
       cpg.method.nameExact("fo", "lf", "ix", "mk", "cnt", "ad").fullName.sorted.l shouldBe List(
-        "ad:decltype(((t+u),t))&(@T0,@T1)<template<typename,typename>>",
-        "ad:decltype(((t-u),t))&(@T0,@T1)<template<typename,typename>>",
+        "ad:decltype(((@p0+@p1),@p0))&(@T0,@T1)<template<typename,typename>>",
+        "ad:decltype(((@p0-@p1),@p0))&(@T0,@T1)<template<typename,typename>>",
         "cnt:enable_if<((sizeof...(@T0)>1)),int>.type(@T0...)<template<typename...>>",
         "cnt:enable_if<((sizeof...(@T0)>2)),int>.type(@T0...)<template<typename...>>",
         "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==16)),int>.type>>",
         "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==8)),int>.type>>",
-        "ix:decltype(t[0])(@T0)<template<typename>>",
-        "ix:decltype(t[1])(@T0)<template<typename>>",
-        "lf:decltype((...+t))(@T0...)<template<typename...>>",
-        "lf:decltype((t+...+0))(@T0...)<template<typename...>>",
-        "mk:decltype(@T0{t})(@T0)<template<typename>>",
-        "mk:decltype(new @T0(t))(@T0)<template<typename>>"
+        "ix:decltype(@p0[0])(@T0)<template<typename>>",
+        "ix:decltype(@p0[1])(@T0)<template<typename>>",
+        "lf:decltype((...+@p0))(@T0...)<template<typename...>>",
+        "lf:decltype((@p0+...+0))(@T0...)<template<typename...>>",
+        "mk:decltype(@T0{@p0})(@T0)<template<typename>>",
+        "mk:decltype(new @T0(@p0))(@T0)<template<typename>>"
       )
     }
   }
@@ -909,6 +909,67 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     "be one method, written with its template parameters by position, which the call links to" in {
       cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)<template<typename>>")
       cpg.call.nameExact("tw").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
+  "A function template whose dependent return names its parameter otherwise in its declaration and its definition" should {
+    val cpg = code(
+      "struct V { int size(); };\ntemplate <typename T> auto sz(T t) -> decltype(t.size());\nint use(V v) { return sz(v); }\n",
+      "a.cpp"
+    ).moreCode(
+      "struct V { int size(); };\ntemplate <typename U> auto sz(U u) -> decltype(u.size()) { return u.size(); }\n",
+      "b.cpp"
+    )
+
+    "be one method, written with its function parameters by position, which the call links to" in {
+      cpg.method.nameExact("sz").fullName.l shouldBe List("sz:decltype(@p0.size())(@T0)<template<typename>>")
+      cpg.call.nameExact("sz").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
+  "Templates that differ in a dependent array bound, a dependent value argument or a function template argument" should {
+    val cpg = code("""
+        |template <typename T, unsigned short N> struct A {
+        |  int f(const A& o) { return 1; }
+        |  int f(const A<T, N + 1>& o) { return 2; }
+        |};
+        |template <unsigned N> int g(int (&a)[N]) { return 1; }
+        |template <unsigned N> int g(int (&a)[N + 1]) { return 2; }
+        |template <int I, typename P> int get(P p);
+        |template <typename T> auto h(T t) -> decltype(get<0>(t)) { return 0; }
+        |template <typename T> auto h(T t) -> decltype(get<1>(t)) { return 1; }
+        |""".stripMargin)
+
+    "be different methods, each written out" in {
+      cpg.method.nameExact("f", "g", "h").fullName.sorted.l shouldBe List(
+        "A.f:int(const A<T,(N+1)>&)",
+        "A.f:int(const A<T,N>&)",
+        "g:int(int(&)[(@T0+1)])<template<unsigned int>>",
+        "g:int(int(&)[@T0])<template<unsigned int>>",
+        "h:decltype(get<0>(@p0))(@T0)<template<typename>>",
+        "h:decltype(get<1>(@p0))(@T0)<template<typename>>"
+      )
+    }
+  }
+
+  "Members of a class template whose parameter types differ in a conditional template argument" should {
+    val cpg = code("""
+        |template <int N> struct Arr { int a[N]; };
+        |template <int N> struct B {
+        |  int f(Arr<(N > 1 ? 1 : 2)> a) { return 0; }
+        |  int f(Arr<(N > 2 ? 1 : 2)> a) { return 1; }
+        |  virtual int g(Arr<(N > 1 ? 1 : 2)> a) { return 0; }
+        |};
+        |template <int N> struct D : B<N> {};
+        |int use(D<3>* p, Arr<1> a) { return p->g(a); }
+        |""".stripMargin)
+
+    "be different methods, with the conditional written out, and a virtual call through a derived class links" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "B.f:int(Arr<(((N>1)?1:2))>)",
+        "B.f:int(Arr<(((N>2)?1:2))>)"
+      )
+      cpg.call.nameExact("g").callee.isExternal.l shouldBe List(false)
     }
   }
 

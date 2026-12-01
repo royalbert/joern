@@ -300,8 +300,8 @@ trait TypeNameProvider { this: AstCreator =>
   private val ElaboratedKeywords = Set("struct", "class", "union", "enum", "typename")
 
   /** The template arguments of a class or function specialization as a signature writes them, e.g. `<int,3>`. */
-  protected def signatureTemplateArguments(arguments: Array[ICPPTemplateArgument]): Option[String] =
-    safeCdtCall(templateArgumentsName(arguments, 0)).flatten
+  protected def signatureTemplateArguments(instance: ICPPTemplateInstance): Option[String] =
+    safeCdtCall(templateArgumentsName(instanceArguments(instance), 0, templateParameters(instance))).flatten
 
   /** A function template's template parameter list as its signature writes it, after the function's qualifiers:
     * [temp.over.link] makes it part of a function template's signature, so two templates that differ only there
@@ -438,12 +438,22 @@ trait TypeNameProvider { this: AstCreator =>
     if (depth > 16 || evaluation == null) None
     else
       evaluation match {
+        // a value that depends on a template parameter is a fixed evaluation of a dependent value (`N` in `A<T, N>`)
         case fixed: EvalFixed =>
-          safeCdtCall(fixed.getValue.numberValue).map(_.toString)
+          safeCdtCall(fixed.getValue.numberValue)
+            .map(_.toString)
+            .orElse(safeCdtCall(fixed.getValue.getEvaluation).filterNot(_ eq fixed).flatMap(inner))
         case binding: EvalBinding =>
           binding.getBinding match {
             case parameter: ICPPTemplateParameter => templateParameterName(parameter)
-            case named: ICPPBinding               =>
+            // a function parameter, in a type that depends on it (`decltype(t.size())`), by its position, `@p0`, as
+            // two declarations that name it otherwise declare one function ([temp.over.link]); the `@` as in `@T0`
+            case parameter: CPPParameter =>
+              Some(binding.getFunctionParameterPosition)
+                .filter(_ >= 0)
+                .orElse(safeCdtCall(parameter.getParameterPosition).filter(_ >= 0))
+                .map(position => s"@p$position")
+            case named: ICPPBinding =>
               safeCdtCall(named.getQualifiedName.filter(_.nonEmpty).mkString(".")).filter(_.nonEmpty)
             case named => Option(named.getName).filter(_.nonEmpty)
           }
@@ -545,11 +555,17 @@ trait TypeNameProvider { this: AstCreator =>
             arguments <- all(constructor.getArguments.toSeq)
           } yield s"$tpe(${arguments.mkString(",")})"
         // a name that denotes an overload set (`f` in `f(t)`)
+        // with its explicit template arguments (`get<0>` in `decltype(get<0>(t))`)
         case functions: EvalFunctionSet =>
-          safeCdtCall(functions.getFunctionSet.getBindings.toSeq.headOption).flatten.collect {
+          val name = safeCdtCall(functions.getFunctionSet.getBindings.toSeq.headOption).flatten.collect {
             case function: ICPPBinding =>
               function.getQualifiedName.filter(_.nonEmpty).mkString(".")
           }
+          val arguments = safeCdtCall(functions.getFunctionSet.getTemplateArguments) match {
+            case Some(args) => templateArgumentsName(args, depth + 1)
+            case None       => Some("")
+          }
+          for { function <- name; args <- arguments } yield s"$function$args"
         case _ => None
       }
   }
@@ -625,7 +641,7 @@ trait TypeNameProvider { this: AstCreator =>
           below(reference.getType, around(reference.getType, s"$operator$declarator"))
         case array: IArrayType =>
           // qualifiers of an array type are those of its elements
-          arraySize(array).flatMap(size => below(array.getType, s"$declarator[$size]", qualifiers))
+          arraySize(array, depth).flatMap(size => below(array.getType, s"$declarator[$size]", qualifiers))
         case function: IFunctionType =>
           val parameters = function.getParameterTypes.toSeq.map { parameter =>
             renderedSignatureType(parameter, "", NoQualifiers, top = true, depth + 1)
@@ -716,10 +732,14 @@ trait TypeNameProvider { this: AstCreator =>
     case _ => ""
   }
 
-  private def arraySize(array: IArrayType): Option[String] = {
+  /** An array's bound: its number, or the expression a dependent bound is (`T (&)[N]`). */
+  private def arraySize(array: IArrayType, depth: Int): Option[String] = {
     Option(array.getSize) match {
       case None       => Some("")
-      case Some(size) => safeCdtCall(size.numberValue).map(_.toString)
+      case Some(size) =>
+        safeCdtCall(size.numberValue)
+          .map(_.toString)
+          .orElse(safeCdtCall(size.getEvaluation).flatMap(renderedEvaluation(_, depth + 1)))
     }
   }
 
@@ -846,15 +866,16 @@ trait TypeNameProvider { this: AstCreator =>
         renderedSignatureType(argument.getTypeValue, "", NoQualifiers, top = false, depth + 1)
       } else {
         templateValueArgument(argument, parameters, index)
-          // a value that depends on a template parameter (`Data<N>`, `enable_if<!is_int<T>::value>`)
+          // a value that depends on a template parameter (`Data<N>`, `enable_if<!is_int<T>::value>`), written from
+          // its evaluation, which may hold a conditional's `?` and `:`
           .orElse(safeCdtCall(argument.getNonTypeEvaluation).flatMap(renderedEvaluation(_, depth + 1)))
           // CDT's text of a value that depends on a template parameter is its evaluation serialized, not a name
           .orElse(
             Option
               .when(!safeCdtCall(argument.getNonTypeEvaluation.isValueDependent).getOrElse(true))(())
               .flatMap(_ => safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
+              .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))
           )
-          .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))
       }
     }
     Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))

@@ -326,7 +326,7 @@ trait FullNameProvider { this: AstCreator =>
     )
     val arguments = function match {
       case instance: ICPPTemplateInstance if explicitSpecialization || instance.isExplicitSpecialization =>
-        signatureTemplateArguments(instance.getTemplateArguments)
+        signatureTemplateArguments(instance)
       case _ => None
     }
     specializedOwnerName(function, explicitSpecialization) match {
