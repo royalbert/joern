@@ -65,6 +65,11 @@ class CustomFileContentProvider(
     open.remove(file)
   }
 
+  // A place on the include path exists only if it is a file: a directory of the include's name (`qt5/QtWidgets` for
+  // `<QtWidgets>` with `qt5` on the path) is skipped and the search goes on, as gcc and clang do.
+  override def getInclusionExists(path: String): Boolean =
+    super.getInclusionExists(path) && !new java.io.File(path).isDirectory
+
   override def getContentForInclusion(path: String, macroDictionary: IMacroDictionary): InternalFileContent = {
     loadContent(path)
   }
