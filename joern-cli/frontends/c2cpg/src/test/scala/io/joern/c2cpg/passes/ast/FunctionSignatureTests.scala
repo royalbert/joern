@@ -1248,6 +1248,10 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       )
       cpg.call.nameExact("v").callee.map(m => (m.filename, m.lineNumber)).l shouldBe List(("v.cpp", Some(4)))
     }
+
+    "name the members of a class local to the source's definition by that function" in {
+      cpg.method.nameExact("put").isExternal(false).fullName.l shouldBe List("N.v(N.E,char*(*)()).Out.put:int(int)")
+    }
   }
 
   "A namespaced function defined twice in one file" should {

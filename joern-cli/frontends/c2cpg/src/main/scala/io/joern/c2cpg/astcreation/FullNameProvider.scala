@@ -517,12 +517,16 @@ trait FullNameProvider { this: AstCreator =>
     * as a signature writes it, so that `operator ulong_t()` and `operator unsigned long()` are one name.
     */
   protected def functionQualifiedName(function: ICPPFunction, explicitSpecialization: Boolean = false): String = {
-    val segments   = qualifiedNameSegments(function)
+    val local = localScopePrefix(function)
+    // a local class's member: its classes and its own name
+    val segments = local.fold(qualifiedNameSegments(function)) { case (_, classes) =>
+      qualifiedNameSegments(function).takeRight(classes + 1)
+    }
     val conversion = Option.when(safeCdtCall(SemanticUtil.isConversionOperator(function)).contains(true))(())
     val path       = stripTemplateTags(
       replaceQualifiedNameSeparator(replaceOperator(conversion.fold(segments)(_ => segments.init).mkString(".")))
     )
-    val qualified             = (localScopePrefix(function).toSeq ++ Seq(path).filter(_.nonEmpty)).mkString(".")
+    val qualified             = (local.map(_._1).toSeq ++ Seq(path).filter(_.nonEmpty)).mkString(".")
     val (ownerPart, namePart) = conversion match {
       case Some(_) => (qualified, conversionName(function))
       case None    =>
@@ -570,27 +574,52 @@ trait FullNameProvider { this: AstCreator =>
       .getOrElse(cleanType(safeCdtCall(safeGetType(function.getType.getReturnType)).getOrElse(Defines.Any)))
 
   /** The function a member of a local class is local to, with its parameter types, as compilers write it (`a()` in
-    * `a()::L::m`); CDT's qualified name of such a member starts at the class. `None` for any other function.
+    * `a()::L::m`), and the number of the member's classes inside that function. CDT's qualified name of such a member
+    * starts at the class. Under a definition CDT reports as a redefinition, whose binding is a problem, it starts at
+    * that definition's own qualified name, which the prefix replaces, and the prefix is the definition's as its
+    * declarator gives it. `None` for any other function.
     */
-  private def localScopePrefix(function: ICPPFunction): Option[String] = {
-    @tailrec
-    def enclosing(binding: IBinding, depth: Int): Option[ICPPFunction] =
+  private def localScopePrefix(function: ICPPFunction): Option[(String, Int)] = {
+    def prefix(name: String, parameters: Seq[IType], varargs: Boolean): String = {
+      val written =
+        parameters.map(parameter => signatureTypeName(parameter).getOrElse(cleanType(safeGetType(parameter))))
+      val dots = if (!varargs) "" else if (written.isEmpty) "..." else ",..."
+      s"$name(${written.mkString(",")}$dots)"
+    }
+    def enclosing(binding: IBinding, depth: Int): Option[(String, Int)] =
       safeCdtCall(binding.getOwner) match {
-        case Some(owner: ICPPFunction)                => Some(owner)
+        case Some(outer: ICPPFunction) =>
+          val parameters = safeCdtCall(outer.getType.getParameterTypes.toSeq).getOrElse(Seq.empty)
+          Some(
+            (
+              prefix(functionQualifiedName(outer), parameters, safeCdtCall(outer.getType.takesVarArgs).contains(true)),
+              depth
+            )
+          )
+        case Some(problem: IProblemBinding) if problem.getID == IProblemBinding.SEMANTIC_INVALID_REDEFINITION =>
+          Option(problem.getASTNode)
+            .flatMap(node =>
+              Iterator.iterate(node)(_.getParent).takeWhile(_ != null).collectFirst {
+                case declarator: IASTFunctionDeclarator => declarator
+              }
+            )
+            .flatMap { declarator =>
+              redefinitionType(declarator).map { tpe =>
+                val parameters = safeCdtCall(tpe.getParameterTypes.toSeq).getOrElse(Seq.empty)
+                (
+                  prefix(
+                    problemFunctionQualifiedName(declarator),
+                    parameters,
+                    safeCdtCall(tpe.takesVarArgs).contains(true)
+                  ),
+                  depth
+                )
+              }
+            }
         case Some(owner: ICPPClassType) if depth < 16 => enclosing(owner, depth + 1)
         case _                                        => None
       }
-    safeCdtCall(function.getOwner).collect { case owner: ICPPClassType => owner }.flatMap(enclosing(_, 0)).map {
-      outer =>
-        val parameters = safeCdtCall(outer.getType.getParameterTypes.toSeq).getOrElse(Seq.empty).map { parameter =>
-          signatureTypeName(parameter).getOrElse(cleanType(safeGetType(parameter)))
-        }
-        val varargs =
-          if (!safeCdtCall(outer.getType.takesVarArgs).contains(true)) ""
-          else if (parameters.isEmpty) "..."
-          else ",..."
-        s"${functionQualifiedName(outer)}(${parameters.mkString(",")}$varargs)"
-    }
+    safeCdtCall(function.getOwner).collect { case owner: ICPPClassType => owner }.flatMap(enclosing(_, 1))
   }
 
   /** The name of the class a member function is named by, where its members are other functions than the template's: a
