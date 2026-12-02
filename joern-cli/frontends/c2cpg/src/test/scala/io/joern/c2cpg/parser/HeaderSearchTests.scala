@@ -533,4 +533,38 @@ class HeaderSearchTests extends AnyWordSpec with Matchers {
       }
     }
   }
+
+  "Headers with an upper-case suffix" should {
+    "be indexed for the lookup by name, `.H` and `.HPP` alike" in {
+      FileUtil.usingTemporaryDirectory("headerSearch") { dir =>
+        Seq("src", "lib/a").foreach(sub => Files.createDirectories(dir.resolve(sub)))
+        Files.writeString(dir / "lib" / "a" / "p.H", "#define P_UPPER 1\n")
+        Files.writeString(dir / "lib" / "q.HPP", "#define Q_UPPER 1\n")
+        val source = dir / "src" / "x.cpp"
+        val code   = "#include \"a/p.H\"\n#include \"q.HPP\"\n"
+        Files.writeString(source, code)
+
+        val config     = Config().withInputPath(dir.toString)
+        val parser     = new CdtParser(config, new HeaderFileFinder(config), None)
+        val List(unit) = parser.parse(code, source, AstCreationPass.Accumulator()).toList
+        unit.getMacroDefinitions.toList.map(_.getName.toString) shouldBe List("P_UPPER", "Q_UPPER")
+      }
+    }
+
+    "end only an include of the same case" in {
+      FileUtil.usingTemporaryDirectory("headerSearch") { dir =>
+        Seq("src", "lib/a").foreach(sub => Files.createDirectories(dir.resolve(sub)))
+        Files.writeString(dir / "lib" / "a" / "x.h", "#define X_LOWER 1\n")
+        Files.writeString(dir / "lib" / "a" / "y.H", "#define Y_UPPER 1\n")
+        val source = dir / "src" / "x.cpp"
+        val code   = "#include \"a/x.H\"\n#include \"a/y.H\"\n"
+        Files.writeString(source, code)
+
+        val config     = Config().withInputPath(dir.toString)
+        val parser     = new CdtParser(config, new HeaderFileFinder(config), None)
+        val List(unit) = parser.parse(code, source, AstCreationPass.Accumulator()).toList
+        unit.getMacroDefinitions.toList.map(_.getName.toString) shouldBe List("Y_UPPER")
+      }
+    }
+  }
 }
