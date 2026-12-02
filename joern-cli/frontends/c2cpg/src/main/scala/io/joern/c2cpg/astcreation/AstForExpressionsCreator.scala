@@ -262,7 +262,11 @@ trait AstForExpressionsCreator { this: AstCreator =>
                 case functionInstance: ICPPFunctionInstance =>
                   functionInstanceToSignature(functionInstance, functionType)
                 case member if templateMember(member).isDefined =>
-                  templateMember(member).map(templateSide => functionTypeToSignature(templateSide.getType)).get
+                  functionTypeToSignature(
+                    templateMember(member)
+                      .flatMap(templateSide => safeCdtCall(templateSide.getType))
+                      .getOrElse(functionType)
+                  )
                 case _ => functionTypeToSignature(functionType)
               }
             }
@@ -296,8 +300,8 @@ trait AstForExpressionsCreator { this: AstCreator =>
             // TODO This wont do if the name is a reference.
             val name =
               stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.toString)))
-            val signature =
-              s"${functionTypeToSignature(if (target eq method) functionType else target.getType)}$constFlag"
+            val targetType = if (target eq method) functionType else safeCdtCall(target.getType).getOrElse(functionType)
+            val signature  = s"${functionTypeToSignature(targetType)}$constFlag"
             val classFullName = safeGetType(fieldRefExpr.getFieldOwnerType)
             val fullName      = s"$classFullName.$name:$signature"
 

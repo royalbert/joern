@@ -203,7 +203,10 @@ trait TypeNameProvider { this: AstCreator =>
         val returnType =
           if (hasDeducedReturnType(binding)) cleanType(safeGetType(tpe.getReturnType))
           else safeCdtCall(binding.getType.getReturnType).map(signatureType).getOrElse(Defines.Any)
-        val parameterTypes = binding.getParameters.map(parameter => signatureType(parameter.getType))
+        val parameterTypes =
+          binding.getParameters.map(parameter =>
+            safeCdtCall(parameter.getType).map(signatureType).getOrElse(Defines.Any)
+          )
         val variadicString = variadicStringForFunction(tpe)
         StringUtils.normalizeSpace(s"$returnType(${parameterTypes.mkString(",")}$variadicString)")
       case _ => functionTypeToSignature(tpe)
@@ -684,7 +687,9 @@ trait TypeNameProvider { this: AstCreator =>
     def isPlain(declarator: IASTDeclarator): Boolean =
       declarator != null && declarator.getPointerOperators.isEmpty && declarator.getNestedDeclarator == null &&
         !declarator.isInstanceOf[IASTArrayDeclarator] && !declarator.isInstanceOf[IASTFunctionDeclarator]
+    // CDT leaves empty slots in the declarations of a binding declared more than once
     names.iterator
+      .filter(_ != null)
       .flatMap(name => Option(name.getParent))
       .flatMap {
         case declarator: IASTDeclarator if isPlain(declarator) =>
@@ -769,8 +774,10 @@ trait TypeNameProvider { this: AstCreator =>
       .filter(_.size == count)
       .toSeq
       .flatMap(_.zipWithIndex.map { case (tpe, index) =>
+        val namesOne =
+          safeCdtCall(namesOperatorTypedef(tpe) || boundTypes.lift(index).exists(namesOperatorTypedef(_)))
         Option
-          .when(namesOperatorTypedef(tpe) || boundTypes.lift(index).exists(namesOperatorTypedef(_)))(tpe)
+          .when(namesOne.contains(true))(tpe)
           .flatMap(signatureTypeName)
       })
   }

@@ -274,6 +274,30 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Functions whose parameter type is a pointer typedef declared three times" should {
+    "be in the graph with their files" in {
+      val cpg = code(
+        """
+          |namespace N { class X; typedef X* H; }
+          |namespace N { typedef X* H; }
+          |namespace N { typedef X* H; }
+          |void grow(N::H n) {}
+          |""".stripMargin,
+        "Test0.cpp"
+      ).moreCode(
+        """
+          |class Y; typedef Y* P; P a;
+          |typedef Y* P; P b;
+          |typedef Y* P;
+          |void grow(P n) {}
+          |""".stripMargin,
+        "Test1.cpp"
+      )
+      cpg.method.nameExact("grow").map(method => method.filename -> method.signature).sorted.l shouldBe
+        List("Test0.cpp" -> "void(N.X*)", "Test1.cpp" -> "void(Y*)")
+    }
+  }
+
   "A function declared with a ptrdiff_t parameter and defined with a long one" should {
     def gMethods(defines: Set[String]): List[String] =
       code("""
