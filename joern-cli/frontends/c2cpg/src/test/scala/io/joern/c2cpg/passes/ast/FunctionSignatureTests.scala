@@ -360,6 +360,21 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Functions whose parameter types CDT cannot resolve, with a pointer and a name that holds a qualifier's letters" should {
+    "be named as written, without the parameter's own qualifiers only" in {
+      val cpg = code("""
+          |void take(Missing<int*, constraint_t> m) {}
+          |void keep(Missing<char*, volatile_t, restrictor> m) {}
+          |void own(Missing<int>* const p) {}
+          |""".stripMargin)
+      cpg.method.nameExact("take", "keep", "own").fullName.sorted.l shouldBe List(
+        "keep:void(Missing<char*,volatile_t,restrictor>)",
+        "own:void(Missing<int>*)",
+        "take:void(Missing<int*,constraint_t>)"
+      )
+    }
+  }
+
   "A member defined in a file that resolves the class template instance its parameter names" should {
     val cpg = code("namespace ns { struct H { int take(std::vector<int>& b); }; }\n", "h.hpp")
       .moreCode("namespace std { template <typename T> class vector { T* d; }; }", "v.hpp")

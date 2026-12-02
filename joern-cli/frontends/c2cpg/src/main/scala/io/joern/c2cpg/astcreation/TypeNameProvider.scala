@@ -285,10 +285,10 @@ trait TypeNameProvider { this: AstCreator =>
       if (!typeText.exists("*&([".contains(_))) {
         joinedTypeParts(typeText.split(' ').toSeq.filterNot(word => word == "const" || word == "volatile"))
       } else {
-        // the qualifiers after the last pointer are the parameter's own
+        // the qualifiers that end the text after the last pointer are the parameter's own
         val last = typeText.lastIndexOf('*')
         if (last >= 0 && !typeText.substring(last).exists("&)]".contains(_))) {
-          typeText.substring(0, last + 1) + typeText.substring(last + 1).replaceAll("const|volatile|restrict", "").trim
+          typeText.replaceAll("(\\s*\\b(const|volatile|restrict)\\b)+$", "")
         } else typeText
       }
     Option(withoutOwn).filter(isNameText)
