@@ -980,6 +980,47 @@ trait TypeNameProvider { this: AstCreator =>
   private def isNameText(text: String): Boolean =
     text.nonEmpty && !text.exists(char => "?#{}".contains(char))
 
+  private def isFullyResolved(tpe: IType): Boolean = {
+    def resolved(part: IType, depth: Int): Boolean = depth > 0 && (part match {
+      case _: ISemanticProblem          => false
+      case _: ICPPTemplateTypeParameter => false
+      case _: ICPPUnknownType           => false
+      case typedef: ITypedef            => resolved(typedef.getType, depth - 1)
+      case pointer: IPointerType        => resolved(pointer.getType, depth - 1)
+      case array: IArrayType            => resolved(array.getType, depth - 1)
+      case qualified: IQualifierType    => resolved(qualified.getType, depth - 1)
+      case reference: ICPPReferenceType => resolved(reference.getType, depth - 1)
+      case function: IFunctionType      =>
+        resolved(function.getReturnType, depth - 1) && function.getParameterTypes.forall(resolved(_, depth - 1))
+      case _ => true
+    })
+    resolved(tpe, 16) && !Try(CPPTemplates.isDependentType(tpe)).getOrElse(true)
+  }
+
+  /** A type as a type full name writes it: CDT's type, each typedef replaced by the type it names in this file, as a
+    * typedef is a file's name for a type and not a type of its own. A typedef of an anonymous struct, union or enum
+    * keeps its name, the only name its type has.
+    */
+  private def resolvedTypeName(tpe: IType): String = {
+    val resolved = cleanType(safeGetType(tpe))
+    if (resolved == Defines.Any && namesTypedefOfAnonymousType(tpe)) {
+      cleanType(Try(ASTTypeUtil.getType(tpe, false)).getOrElse(Defines.Any))
+    } else { resolved }
+  }
+
+  private def namesTypedefOfAnonymousType(tpe: IType): Boolean = {
+    @scala.annotation.tailrec
+    def innermostTypedef(part: IType): Option[ITypedef] = part match {
+      case typedef: ITypedef            => Some(typedef)
+      case pointer: IPointerType        => innermostTypedef(pointer.getType)
+      case array: IArrayType            => innermostTypedef(array.getType)
+      case qualified: IQualifierType    => innermostTypedef(qualified.getType)
+      case reference: ICPPReferenceType => innermostTypedef(reference.getType)
+      case _                            => None
+    }
+    innermostTypedef(tpe).exists(namesAnonymousType)
+  }
+
   /** Whether a typedef names an anonymous struct, union or enum, whose only name it is. */
   private def namesAnonymousType(typedef: ITypedef): Boolean = {
     @scala.annotation.tailrec
@@ -1276,6 +1317,10 @@ trait TypeNameProvider { this: AstCreator =>
         cleanType(safeGetType(value.getType.getReturnType))
       case Some(value: ICPPFunction) if !value.getType.toString.startsWith("?") =>
         cleanType(safeGetType(value.getType.getReturnType))
+      case Some(function: IFunction)
+          if safeCdtCall(function.getType.getReturnType).exists(isFullyResolved) &&
+            resolvedTypeName(function.getType.getReturnType) != Defines.Any =>
+        resolvedTypeName(function.getType.getReturnType)
       case _ if declarator.getParent.isInstanceOf[IASTSimpleDeclaration] =>
         cleanType(typeForDeclSpecifier(declarator.getParent.asInstanceOf[IASTSimpleDeclaration].getDeclSpecifier))
       case _ if declarator.getParent.isInstanceOf[IASTFunctionDefinition] =>

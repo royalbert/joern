@@ -344,8 +344,9 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
       cpg.method.nameExact("main").ast.isCall.methodFullName.l shouldBe List(
         // we can not resolve the implicit constructor call case:
         "<unresolvedNamespace>.get_foo:<unresolvedSignature>(0)",
-        "get_foo:foo()<template<foo>>"
+        "get_foo:ANY()<template<foo>>"
       )
+      cpg.method.nameExact("get_foo").fullName.l shouldBe List("get_foo:ANY()<template<foo>>")
       pendingUntilFixed {
         cpg.method.nameExact("main").ast.isCall.typeFullName.l shouldBe List("foo", "foo")
         cpg.method.nameExact("main").ast.isCall.methodFullName.l shouldBe List("get_foo:foo()", "get_foo:foo()")

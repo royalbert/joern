@@ -14,6 +14,7 @@ import org.eclipse.cdt.internal.core.dom.parser.c.{
   CPointerType
 }
 import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.EvalFunctionCall
+import org.eclipse.cdt.internal.core.dom.parser.cpp.ICPPInternalBinding
 import org.eclipse.cdt.internal.core.dom.parser.cpp.{
   CPPASTFoldExpression,
   CPPASTIdExpression,
@@ -29,7 +30,7 @@ import scala.util.Try
 
 trait AstForExpressionsCreator { this: AstCreator =>
 
-  import FullNameProvider.{qualifierSuffix, replaceOperator, stripTemplateTags}
+  import FullNameProvider.{qualifierSuffix, replaceOperator, stripTemplateTags, MethodFullNameInfo}
 
   private val OperatorMap: Map[Int, String] = Map(
     IASTBinaryExpression.op_multiply         -> Operators.multiplication,
@@ -516,36 +517,84 @@ trait AstForExpressionsCreator { this: AstCreator =>
     name: String
   ): (String, String) = {
     if (function.isExternC) { (StringUtils.normalizeSpace(name), "") }
-    else {
-      val specialization = explicitSpecialization(function).map(_._1)
-      val parameters     = (specialization, function) match {
-        case (Some(explicit), _)                            => functionTypeToSignature(explicit.getType)
-        case (None, functionInstance: ICPPFunctionInstance) =>
-          functionInstanceToSignature(functionInstance, functionType)
-        case (None, member) if templateMember(member).isDefined =>
-          functionTypeToSignature(
-            templateMember(member)
-              .flatMap(templateSide => safeCdtCall(templateSide.getType))
-              .getOrElse(functionType)
-          )
-        case _ => functionTypeToSignature(functionType)
+    else
+      declaredMethodName(function).map(info => (info.fullName, info.signature)).getOrElse {
+        val specialization = explicitSpecialization(function).map(_._1)
+        val parameters     = (specialization, function) match {
+          case (Some(explicit), _)                            => functionTypeToSignature(explicit.getType)
+          case (None, functionInstance: ICPPFunctionInstance) =>
+            functionInstanceToSignature(functionInstance, functionType)
+          case (None, member) if templateMember(member).isDefined =>
+            functionTypeToSignature(
+              templateMember(member)
+                .flatMap(templateSide => safeCdtCall(templateSide.getType))
+                .getOrElse(functionType)
+            )
+          case _ => functionTypeToSignature(functionType)
+        }
+        // a member function called without an object expression has the qualifiers of its METHOD's signature, and a
+        // template's instance the template's head
+        val template = specialization match {
+          case Some(_) => None
+          case None    =>
+            templateMember(function).orElse(function match {
+              case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
+              case _                              => None
+            })
+        }
+        val qualifiers = functionType match {
+          case cpp: ICPPFunctionType => qualifierSuffix(cpp)
+          case _                     => ""
+        }
+        val signature = s"$parameters$qualifiers${template.map(templateHeadSuffix).getOrElse("")}"
+        (
+          s"${functionQualifiedName(specialization.getOrElse(function), specialization.isDefined)}:$signature",
+          signature
+        )
       }
-      // a member function called without an object expression has the qualifiers of its METHOD's signature, and a
-      // template's instance the template's head
-      val template = specialization match {
-        case Some(_) => None
-        case None    =>
-          templateMember(function).orElse(function match {
-            case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
-            case _                              => None
-          })
+  }
+
+  /** The full name and signature of the METHOD for `function`, built by the code that names that METHOD: from its
+    * definition in this translation unit, else from its first declaration. An instance of a function template with no
+    * declaration of its own is named from the explicit specialization it instantiates, else from the template, as its
+    * METHOD is. CDT's own types for a call can spell a part otherwise than the METHOD (a parameter type CDT cannot
+    * resolve reads `ANY`, a deduced return its deduced type), so a call named from them misses such a METHOD.
+    */
+  private def declaredMethodName(function: ICPPFunction): Option[MethodFullNameInfo] = {
+    val declarator = function match {
+      case instance: ICPPFunctionInstance =>
+        declaratorOfBinding(instance)
+          .orElse(explicitSpecialization(instance).map(_._2))
+          .orElse(safeCdtCall(instance.getSpecializedBinding).flatMap(declaratorOfBinding))
+      case other => declaratorOfBinding(other).orElse(explicitSpecialization(other).map(_._2))
+    }
+    declarator.map { functionDeclarator =>
+      functionDeclarator.getParent match {
+        case definition: IASTFunctionDefinition => methodFullNameInfo(definition)
+        case _                                  => methodFullNameInfo(functionDeclarator)
       }
-      val qualifiers = functionType match {
-        case cpp: ICPPFunctionType => qualifierSuffix(cpp)
-        case _                     => ""
-      }
-      val signature = s"$parameters$qualifiers${template.map(templateHeadSuffix).getOrElse("")}"
-      (s"${functionQualifiedName(specialization.getOrElse(function), specialization.isDefined)}:$signature", signature)
+    }
+  }
+
+  /** The declarator of a function binding's definition in this translation unit, else of its first declaration. */
+  private def declaratorOfBinding(binding: IBinding): Option[IASTFunctionDeclarator] = {
+    binding match {
+      case internal: ICPPInternalBinding =>
+        val declarations = Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+        declarations.iterator.flatMap(functionDeclaratorOf).nextOption()
+      case _ => None
+    }
+  }
+
+  /** The function declarator a binding's declaration node is, or names. */
+  private def functionDeclaratorOf(node: IASTNode): Option[IASTFunctionDeclarator] = {
+    node match {
+      case declarator: IASTFunctionDeclarator => Some(declarator)
+      case name: IASTName                     =>
+        Iterator.iterate(name.getParent)(_.getParent).takeWhile(_ != null).collectFirst {
+          case declarator: IASTFunctionDeclarator => declarator
+        }
+      case _ => None
     }
   }
 
