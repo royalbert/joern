@@ -8,7 +8,8 @@ import io.shiftleft.semanticcpg.utils.FileUtil.*
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, Path, Paths}
+import scala.collection.mutable
 
 class HeaderSearchTests extends AnyWordSpec with Matchers {
 
@@ -530,6 +531,77 @@ class HeaderSearchTests extends AnyWordSpec with Matchers {
           ("WriterImpl.cpp", "statistics/core/writer/WriterImpl.hpp") -> wrapper.toString,
           ("WriterImpl.hpp", "core/writer/WriterImpl.hpp")            -> base.toString
         )
+      }
+    }
+  }
+
+  // parses `code` as `source` with `system` as the host compiler's include paths
+  private def parseWithSystemPaths(config: Config, code: String, source: Path, system: Seq[Path]) = {
+    val parserConfig =
+      ParserConfig.fromConfig(config, None).copy(systemIncludePathsC = mutable.LinkedHashSet.from(system))
+    val parser = new CdtParser(config, new HeaderFileFinder(config), None, parserConfig)
+    parser.parse(code, source, AstCreationPass.Accumulator()).toList
+  }
+
+  "An include that the code base holds and a system include path holds too" should {
+    "be read from the code base's header" in {
+      FileUtil.usingTemporaryDirectory("headerSearch") { dir =>
+        FileUtil.usingTemporaryDirectory("system") { system =>
+          Seq("src", "kernel/sys").foreach(sub => Files.createDirectories(dir.resolve(sub)))
+          Files.createDirectories(system / "sys")
+          Files.writeString(dir / "kernel" / "sys" / "cdefs.h", "#define WHICH 1\n")
+          Files.writeString(system / "sys" / "cdefs.h", "#define WHICH 2\n")
+          val source = dir / "src" / "a.c"
+          val code   = "#include <sys/cdefs.h>\nint value = WHICH;\n"
+          Files.writeString(source, code)
+
+          val config     = Config(includePaths = Seq(dir.toString)).withInputPath(dir.toString)
+          val List(unit) = parseWithSystemPaths(config, code, source, Seq(system))
+          unit.getIncludeDirectives.toList.map(_.getPath) shouldBe List((dir / "kernel" / "sys" / "cdefs.h").toString)
+        }
+      }
+    }
+  }
+
+  "An include of a file name alone that the code base holds and a system include path holds too" should {
+    "be read from the system include path" in {
+      FileUtil.usingTemporaryDirectory("headerSearch") { dir =>
+        FileUtil.usingTemporaryDirectory("system") { system =>
+          Seq("src", "compat").foreach(sub => Files.createDirectories(dir.resolve(sub)))
+          Files.writeString(dir / "compat" / "stdlib.h", "#define WHICH 1\n")
+          Files.writeString(system / "stdlib.h", "#define WHICH 2\n")
+          val source = dir / "src" / "a.c"
+          val code   = "#include <stdlib.h>\nint value = WHICH;\n"
+          Files.writeString(source, code)
+
+          val config     = Config(includePaths = Seq(dir.toString)).withInputPath(dir.toString)
+          val List(unit) = parseWithSystemPaths(config, code, source, Seq(system))
+          unit.getIncludeDirectives.toList.map(_.getPath) shouldBe List((system / "stdlib.h").toString)
+        }
+      }
+    }
+  }
+
+  "An include_next in a system include path" should {
+    "read the next system include path's header, though the code base holds one" in {
+      FileUtil.usingTemporaryDirectory("headerSearch") { dir =>
+        FileUtil.usingTemporaryDirectory("system") { system =>
+          Seq("src", "lib/sys").foreach(sub => Files.createDirectories(dir.resolve(sub)))
+          Seq("first", "second/sys").foreach(sub => Files.createDirectories(system.resolve(sub)))
+          Files.writeString(dir / "lib" / "sys" / "limits.h", "#define WHICH 1\n")
+          Files.writeString(system / "first" / "wrap.h", "#include_next <sys/limits.h>\n")
+          Files.writeString(system / "second" / "sys" / "limits.h", "#define WHICH 2\n")
+          val source = dir / "src" / "a.c"
+          val code   = "#include <wrap.h>\nint value = WHICH;\n"
+          Files.writeString(source, code)
+
+          val config     = Config().withInputPath(dir.toString)
+          val List(unit) = parseWithSystemPaths(config, code, source, Seq(system / "first", system / "second"))
+          unit.getIncludeDirectives.toList.map(_.getPath) shouldBe List(
+            (system / "first" / "wrap.h").toString,
+            (system / "second" / "sys" / "limits.h").toString
+          )
+        }
       }
     }
   }

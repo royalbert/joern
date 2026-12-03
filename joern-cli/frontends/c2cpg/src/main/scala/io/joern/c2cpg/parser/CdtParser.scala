@@ -127,17 +127,24 @@ object CdtParser {
 
 }
 
-class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationDatabase: Option[CompilationDatabase])
-    extends ParseProblemsLogger
+class CdtParser private[parser] (
+  config: Config,
+  headerFileFinder: HeaderFileFinder,
+  compilationDatabase: Option[CompilationDatabase],
+  parserConfig: ParserConfig
+) extends ParseProblemsLogger
     with PreprocessorStatementsLogger {
 
   import io.joern.c2cpg.parser.CdtParser.*
 
+  def this(config: Config, headerFileFinder: HeaderFileFinder, compilationDatabase: Option[CompilationDatabase]) = {
+    this(config, headerFileFinder, compilationDatabase, ParserConfig.fromConfig(config, compilationDatabase))
+  }
+
   // Parsers are created before the parallel parse starts; see `expandBuiltinMacros`.
   expandBuiltinMacros()
 
-  private val parserConfig = ParserConfig.fromConfig(config, compilationDatabase)
-  private val log          = new DefaultLogService
+  private val log = new DefaultLogService
 
   private val opts: Int = {
     var flags =
@@ -160,17 +167,28 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
   }
 
   private def createScannerInfo(file: Path): ScannerInfo = {
-    val additionalIncludes = if (FileDefaults.hasCppFileExtension(file.toString)) {
+    val fileSpecificDefines = parserConfig.definedSymbolsPerFile.getOrElse(file.toString, Map.empty)
+    new ScannerInfo(
+      (parserConfig.definedSymbols ++ fileSpecificDefines).asJava,
+      (givenIncludePaths(file) ++ systemIncludePaths(file)).toArray
+    )
+  }
+
+  // the include paths of the compilation database and the command line, in that order
+  private def givenIncludePaths(file: Path): Seq[String] = {
+    val fileSpecificIncludes = parserConfig.includesPerFile.getOrElse(file.toString, mutable.LinkedHashSet.empty)
+    fileSpecificIncludes.toSeq ++ parserConfig.userIncludePaths.map(_.toString)
+  }
+
+  // the host compiler's include paths that are not given include paths too, in their order
+  private def systemIncludePaths(file: Path): Seq[String] = {
+    val discovered = if (FileDefaults.hasCppFileExtension(file.toString)) {
       parserConfig.systemIncludePathsCPP
     } else {
       parserConfig.systemIncludePathsC
     }
-    val fileSpecificDefines  = parserConfig.definedSymbolsPerFile.getOrElse(file.toString, Map.empty)
-    val fileSpecificIncludes = parserConfig.includesPerFile.getOrElse(file.toString, mutable.LinkedHashSet.empty)
-    new ScannerInfo(
-      (parserConfig.definedSymbols ++ fileSpecificDefines).asJava,
-      fileSpecificIncludes.toArray ++ (parserConfig.userIncludePaths ++ additionalIncludes).map(_.toString).toArray
-    )
+    val givenPaths = givenIncludePaths(file).toSet
+    discovered.toSeq.map(_.toString).filterNot(givenPaths.contains)
   }
 
   def parse(file: Path, language: ILanguage, accumulator: AstCreationPass.Accumulator): Option[IASTTranslationUnit] = {
@@ -201,8 +219,9 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
     accumulator: AstCreationPass.Accumulator
   ): ParseResult = {
     val relativeFilePath    = SourceFiles.toRelativePath(file.toString, config.inputPath)
-    val fileContentProvider = new CustomFileContentProvider(headerFileFinder, file.toString, accumulator)
-    val scannerInfo         = createScannerInfo(file)
+    val fileContentProvider =
+      new CustomFileContentProvider(headerFileFinder, file.toString, accumulator, systemIncludePaths(file))
+    val scannerInfo = createScannerInfo(file)
     safeParseInternal(fileContent, scannerInfo, fileContentProvider, lang, relativeFilePath)
   }
 

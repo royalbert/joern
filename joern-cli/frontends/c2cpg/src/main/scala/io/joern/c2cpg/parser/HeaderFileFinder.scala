@@ -24,6 +24,7 @@ class HeaderFileFinder(config: Config) {
     .groupMap(_.fileName)(_.toString)
 
   private val includeCache  = new ConcurrentHashMap[(String, String, String), List[String]]()
+  private val holdsCache    = new ConcurrentHashMap[String, java.lang.Boolean]()
   private val realPathCache = new ConcurrentHashMap[String, Option[Path]]()
   private lazy val root     = realPath(config.inputPath)
 
@@ -65,6 +66,12 @@ class HeaderFileFinder(config: Config) {
       .find(candidate => includerReal.isEmpty || realPath(candidate) != includerReal)
       .filterNot(best => realPath(best).exists(open.contains))
   }
+
+  /** Whether the code base holds a header whose path ends with the include as written, as `find` compares them. */
+  def holds(include: String): Boolean =
+    holdsCache
+      .computeIfAbsent(include, _ => java.lang.Boolean.valueOf(ranked(include, include, "").nonEmpty))
+      .booleanValue
 
   /** The file name of an include or a path, as both are written with `/` or the platform's separator. */
   private[parser] def fileName(path: String): String =
