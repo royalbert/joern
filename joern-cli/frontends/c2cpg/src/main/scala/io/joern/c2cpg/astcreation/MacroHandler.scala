@@ -2,6 +2,7 @@ package io.joern.c2cpg.astcreation
 
 import io.joern.c2cpg.passes.FunctionDeclNodePass
 import io.joern.x2cpg.Ast
+import io.joern.x2cpg.AstEdge
 import io.shiftleft.codepropertygraph.generated.nodes.*
 import io.shiftleft.codepropertygraph.generated.{DispatchTypes, EvaluationStrategies}
 import io.shiftleft.semanticcpg.language.types.structure.NamespaceTraversal
@@ -218,7 +219,8 @@ trait MacroHandler { this: AstCreator =>
     * image location of such an expression is the argument's text in the file. Where the argument uses a macro, the
     * tokens of that macro's expansion have no place in the file, so the expression is instead one with as many tokens
     * as the expanded argument, all from the argument or from macros, and the same code as the expanded argument. An
-    * argument that the expansion only uses with `#` or `##`, or not at all, has no such expression.
+    * argument that the expansion only uses with `#` or `##`, or not at all, has no such expression. Each identifier in
+    * a copy refers to what the identifier it copies refers to.
     */
   private def argumentTrees(
     node: IASTNode,
@@ -261,8 +263,13 @@ trait MacroHandler { this: AstCreator =>
         case None                => toVisit.pushAll(current.getChildren.reverseIterator.filter(inExpansion))
       }
     }
+    lazy val astChildren = ast.edges.groupBy(_.src)
     arguments.indices.toList.map { index =>
-      argumentRoots.get(index).map(root => ast.subTreeCopy(root.asInstanceOf[AstNodeNew], index + 1))
+      argumentRoots.get(index).map { root =>
+        val copy = ast.subTreeCopy(root.asInstanceOf[AstNodeNew], index + 1)
+        referLikeOriginals(astChildren, root, copy)
+        copy
+      }
     }
   }
 
@@ -329,6 +336,24 @@ trait MacroHandler { this: AstCreator =>
         depth == 0
       }
       .getOrElse(-1)
+  }
+
+  /** Registers each identifier in `copy`, the copy of the subtree rooted in `root`, as a reference that resolves like
+    * the identifier it copies. `Ast.subTreeCopy` lists the nodes of the copy in the pre-order of the original subtree.
+    */
+  private def referLikeOriginals(children: Map[NewNode, collection.Seq[AstEdge]], root: NewNode, copy: Ast): Unit = {
+    val original = mutable.ListBuffer.empty[NewNode]
+    val toVisit  = mutable.Stack[NewNode](root)
+    while (toVisit.nonEmpty) {
+      val current = toVisit.pop()
+      original.append(current)
+      toVisit.pushAll(children.getOrElse(current, Nil).map(_.dst).reverseIterator)
+    }
+    original.iterator.zip(copy.nodes.iterator).foreach {
+      case (originalIdentifier: NewIdentifier, copiedIdentifier: NewIdentifier) =>
+        scope.addVariableReferenceLike(originalIdentifier, copiedIdentifier)
+      case _ =>
+    }
   }
 
   private def isExpandedFromMacro(node: IASTNode): Boolean = expandedFromMacro(node).nonEmpty

@@ -515,6 +515,20 @@ class MacroHandlingTests extends C2CpgSuite {
         "ID(p * 2)"         -> List("1:p * 2")
       )
     }
+
+    "refer from each identifier in an argument to the variable it names" in {
+      val List(macroCall) = cpg.call.codeExact("WR(0x10, p + 1)").l
+      val List(p)         = macroCall.argument(2).ast.isIdentifier.l
+      p.refsTo.l shouldBe cpg.method.nameExact("f").parameter.nameExact("p").l
+      cpg.call
+        .dispatchTypeExact(DispatchTypes.INLINED)
+        .argument
+        .ast
+        .isIdentifier
+        .filter(_.refsTo.isEmpty)
+        .code
+        .l shouldBe List()
+    }
   }
 
   "MacroHandlingTests15" should {
