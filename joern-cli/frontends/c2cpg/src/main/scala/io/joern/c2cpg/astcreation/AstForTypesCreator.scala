@@ -582,7 +582,8 @@ trait AstForTypesCreator { this: AstCreator =>
   }
 
   /** An enumerator is typed with its enum's type, `enumTypeFullName`, which is how a variable declared with the enum is
-    * typed, or with the base type a C++ enum gives.
+    * typed, or with the base type a C++ enum gives. An enum without a tag and without a declarator is named `<enum>N`
+    * by a counter of its file, a name the enums of other files share, so its enumerators keep the type CDT gives them.
     */
   private def enumeratorTypeName(
     enumerator: IASTEnumerationSpecifier.IASTEnumerator,
@@ -591,17 +592,22 @@ trait AstForTypesCreator { this: AstCreator =>
     enumerator.getParent match {
       case enumeration: ICPPASTEnumerationSpecifier if enumeration.getBaseType != null =>
         enumeration.getBaseType.toString
-      case _ => enumTypeFullName
+      case _ if enumTypeFullName.contains(AnonymousEnumName) => typeFor(enumerator)
+      case _                                                 => enumTypeFullName
     }
   }
+
+  private val AnonymousEnumName = "<enum>"
 
   /** The names of the enum member that the AST creator of another file creates for `enumerator`, for a reference to it
     * from this file: the name and full name [[astsForEnum]] gives the enum's TYPE_DECL there, and the member's type.
     *
     * They are read from the enum's declaration, which CDT's binding of the reference leads to, so they do not depend on
-    * where the reference is. `None` where the declaring file's AST creator gives a name that cannot be read from the
-    * declaration alone: an enum without a tag and without a declarator is named `<enum>N` by a counter of that file,
-    * and the name of an enum without a C++ binding inside a struct or a function depends on that scope.
+    * where the reference is. An enum without a tag and without a declarator at file scope is named `<enum>N` by a
+    * counter of that file: N is counted here from the file's enums without a tag that this translation unit holds, and
+    * `EnumeratorReferenceLinkerPass` replaces the name with the one of the member it links the reference to. `None`
+    * where the name depends on the scope the enum is declared in: an enum without a C++ binding inside a struct or a
+    * function.
     */
   protected def enumMemberNamesFromDeclaration(
     enumerator: IASTEnumerationSpecifier.IASTEnumerator
@@ -630,12 +636,39 @@ trait AstForTypesCreator { this: AstCreator =>
           declaration.getDeclarators.headOption
             .map(declarator => registerType(shortName(declarator)))
             .filter(_.nonEmpty)
+            .orElse(anonymousEnumIndex(enumeration).map(index => s"$AnonymousEnumName$index"))
             .map(alias => (alias, alias))
         case _ => None
       }
     } else {
       None
     }
+  }
+
+  /** The position of `enumeration` among the enums without a tag declared at file scope in its file, in the order of
+    * the file: the N of the `<enum>N` the file's own AST creator names it with, when it parses the same declarations.
+    * Inactive declarations count as they do for that AST creator.
+    */
+  private def anonymousEnumIndex(enumeration: IASTEnumerationSpecifier): Option[Int] = {
+    def fileScopeDeclarations(declarations: Array[IASTDeclaration]): Iterator[IASTDeclaration] = {
+      declarations.iterator.flatMap {
+        case linkage: ICPPASTLinkageSpecification => fileScopeDeclarations(linkage.getDeclarations)
+        case declaration                          => Iterator(declaration)
+      }
+    }
+    for {
+      location <- nullSafeFileLocation(enumeration)
+      file           = location.getFileName
+      anonymousEnums = fileScopeDeclarations(cdtAst.getDeclarations(includeInactive)).collect {
+        case declaration: IASTSimpleDeclaration
+            if declaration.getDeclSpecifier.isInstanceOf[IASTEnumerationSpecifier] &&
+              shortName(declaration.getDeclSpecifier).isEmpty &&
+              nullSafeFileLocation(declaration).exists(_.getFileName == file) =>
+          declaration.getDeclSpecifier
+      }
+      index = anonymousEnums.indexWhere(_ eq enumeration)
+      if index >= 0
+    } yield index
   }
 
   private def isDeclaredAtFileScope(enumeration: IASTEnumerationSpecifier): Boolean = {

@@ -211,6 +211,75 @@ class IncludedEnumReferenceTests extends C2CpgSuite {
       accesses("beta_led", "LED_BLUE").referencedMember.l shouldBe declared("boards/beta/beta_board.h", "LED_BLUE")
     }
 
+    "reach the header's own enum when anonymous enums of two headers share a name" in {
+      val cpg = code(
+        """
+          |enum { NORTH, SOUTH };
+          |""".stripMargin,
+        "compass.h"
+      ).moreCode(
+        """
+          |enum { LEFT, RIGHT };
+          |""".stripMargin,
+        "hand.h"
+      ).moreCode(
+        """
+          |#include "compass.h"
+          |#include "hand.h"
+          |int turn(void) { return SOUTH + RIGHT; }
+          |""".stripMargin,
+        "turn.c"
+      ).moreCode(
+        """
+          |#include "hand.h"
+          |int side(void) { return LEFT; }
+          |""".stripMargin,
+        "side.c"
+      )
+      def declared(file: String, name: String)   = cpg.typeDecl.filenameExact(file).member.nameExact(name).l
+      def accesses(method: String, name: String) =
+        cpg.method.nameExact(method).ast.isCall.nameExact(Operators.fieldAccess).codeExact(name).l
+      declared("compass.h", "SOUTH").size shouldBe 1
+      declared("hand.h", "RIGHT").size shouldBe 1
+
+      accesses("turn", "SOUTH").referencedMember.l shouldBe declared("compass.h", "SOUTH")
+      accesses("turn", "RIGHT").referencedMember.l shouldBe declared("hand.h", "RIGHT")
+      accesses("side", "LEFT").referencedMember.l shouldBe declared("hand.h", "LEFT")
+      cpg.identifier.nameExact("SOUTH", "RIGHT", "LEFT").l shouldBe empty
+      cpg.local.nameExact("SOUTH", "RIGHT", "LEFT").l shouldBe empty
+      // `<enum>0` names the enum of each header, so it does not type the members
+      cpg.member.nameExact("NORTH", "SOUTH", "LEFT", "RIGHT").typeFullName.toSet shouldBe Set("ANY")
+    }
+
+    "name the base after the linked member's enum when the header's own parse numbers its anonymous enums otherwise" in {
+      val cpg = code(
+        """
+          |#ifndef EXTRA_MODES
+          |#define EXTRA_MODES
+          |#endif
+          |EXTRA_MODES
+          |enum { MODE_OFF, MODE_ON };
+          |""".stripMargin,
+        "mode.h"
+      ).moreCode(
+        """
+          |#define EXTRA_MODES enum { LEGACY_MODE };
+          |#include "mode.h"
+          |int on(void) { return MODE_ON; }
+          |""".stripMargin,
+        "on.c"
+      )
+      val modeOn = cpg.typeDecl.filenameExact("mode.h").member.nameExact("MODE_ON").l
+      modeOn.typeDecl.fullName.l shouldBe List("<enum>0")
+      inside(cpg.method.nameExact("on").ast.isCall.nameExact(Operators.fieldAccess).l) { case List(access: Call) =>
+        inside(access.argument.l) { case List(base: TypeRef, field: FieldIdentifier) =>
+          base.typeFullName shouldBe "<enum>0"
+          field.canonicalName shouldBe "MODE_ON"
+        }
+        access.referencedMember.l shouldBe modeOn
+      }
+    }
+
     "link the copy a macro call makes of an argument as its original" in {
       val cpg = code(
         """
