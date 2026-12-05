@@ -253,7 +253,7 @@ class VirtualDispatchTests extends C2CpgSuite(FileDefaults.CppExt) {
         List("B.v:void(int)", "E.v:void(int)", "F.v:void(int)", "G.v:void(int)", "M.v:void(int)")
       inside(cpg.call.codeExact("pd->s(5)").l) { case List(call) =>
         call.dispatchType shouldBe DispatchTypes.STATIC_DISPATCH
-        call.callee.l should have size 1
+        call.callee.fullName.l shouldBe List("B.s:void(int)")
       }
     }
 

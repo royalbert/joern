@@ -500,9 +500,9 @@ trait AstForFunctionsCreator { this: AstCreator =>
         val constructorCallName = shortName(memberInitializerId)
         val typeFullName        =
           constructorInvocationTypeFullName(memberInitializerId).getOrElse(fullName(memberInitializerId))
-        val signature = constructorCallSignature(init, memberInitializerId)
-          .getOrElse(s"${Defines.Void}(${initializerSignature(c)})")
-        val fullNameWithSig     = s"$typeFullName.$constructorCallName:$signature"
+        val constructor         = calledConstructorName(init, memberInitializerId)
+        val signature           = constructor.map(_._2).getOrElse(s"${Defines.Void}(${initializerSignature(c)})")
+        val fullNameWithSig     = constructor.map(_._1).getOrElse(s"$typeFullName.$constructorCallName:$signature")
         val constructorCallCode = code(init)
         val args                = astsForConstructorInitializer(c)
         chainedConstructorInvocationAst(init, typeFullName, fullNameWithSig, signature, constructorCallCode, args)

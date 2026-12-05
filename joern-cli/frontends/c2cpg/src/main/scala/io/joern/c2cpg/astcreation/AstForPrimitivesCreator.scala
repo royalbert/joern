@@ -3,7 +3,6 @@ package io.joern.c2cpg.astcreation
 import io.joern.x2cpg.Ast
 import io.shiftleft.codepropertygraph.generated.nodes.{NewMethod, NewMethodRef, NewTypeDecl}
 import io.shiftleft.codepropertygraph.generated.{DispatchTypes, EvaluationStrategies, Operators}
-import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.*
 import org.eclipse.cdt.core.dom.ast.cpp.{
   ICPPASTNamespaceDefinition,
@@ -26,7 +25,7 @@ import scala.annotation.tailrec
 
 trait AstForPrimitivesCreator { this: AstCreator =>
 
-  import FullNameProvider.{qualifierSuffix, stripTemplateTags}
+  import FullNameProvider.stripTemplateTags
 
   protected def astForComment(comment: IASTComment): Ast =
     Ast(commentNode(comment, code(comment), fileName(comment)))
@@ -303,19 +302,10 @@ trait AstForPrimitivesCreator { this: AstCreator =>
   protected def astForQualifiedName(qualId: CPPASTQualifiedName): Ast = {
     safeGetBinding(qualId) match {
       case Some(function: ICPPFunction) =>
-        val name      = qualId.getLastName.toString
-        val signature = if (function.isExternC) {
-          ""
-        } else {
-          val fnType = function.getType
-          s"${functionTypeToSignature(fnType)}${qualifierSuffix(fnType)}"
-        }
-        val fullName = if (function.isExternC) {
-          StringUtils.normalizeSpace(name)
-        } else {
-          s"${functionQualifiedName(function)}:$signature"
-        }
-        val functionType = cleanType(safeGetType(function.getType))
+        val name = qualId.getLastName.toString
+        // named as a call of the function names it: `&Box<int>::put` refers to the METHOD of `Box<T>::put`
+        val (fullName, _) = calledFunctionName(function, function.getType, name)
+        val functionType  = cleanType(safeGetType(function.getType))
         Ast(methodRefNode(qualId, name, fullName, registerType(functionType)))
       case _ =>
         val op           = Operators.fieldAccess

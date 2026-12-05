@@ -433,8 +433,9 @@ class CallTests extends C2CpgSuite {
 
       val calls = cpg.call.nameExact("()").l
       calls.size shouldBe 4
-      calls.map(_.methodFullName).distinct shouldBe List("Cmp.():bool(int,int)")
-      calls.map(_.signature).distinct shouldBe List("bool(int,int)")
+      calls.map(_.methodFullName).distinct shouldBe List("Cmp.():bool(int,int)<const>")
+      calls.map(_.signature).distinct shouldBe List("bool(int,int)<const>")
+      calls.flatMap(_.callee.isExternal.l).distinct shouldBe List(false)
       calls.map(_.dispatchType).distinct shouldBe List(DispatchTypes.STATIC_DISPATCH)
       calls.map(_.typeFullName).distinct shouldBe List("bool")
 
