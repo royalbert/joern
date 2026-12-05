@@ -16,6 +16,8 @@ object ParserConfig {
       mutable.LinkedHashSet.empty,
       Map.empty,
       Map.empty,
+      Map.empty,
+      Map.empty,
       Map.empty
     )
 
@@ -26,6 +28,12 @@ object ParserConfig {
     }.toMap
     val includes = commands.map { cmd =>
       cmd.compiledFile() -> cmd.includes()
+    }.toMap
+    val systemIncludes = commands.map { cmd =>
+      cmd.compiledFile() -> cmd.systemIncludes()
+    }.toMap
+    val quoteIncludes = commands.map { cmd =>
+      cmd.compiledFile() -> cmd.quoteIncludes()
     }.toMap
     val defaultDefines =
       DefaultDefines.MSVC_INTEGER_TYPES ++ DefaultDefines.ALIGNMENT_SPECIFIER ++ DefaultDefines.C11_KEYWORDS
@@ -46,7 +54,9 @@ object ParserConfig {
       IncludeAutoDiscovery.discoverIncludePathsCPP(config),
       definedSymbols,
       compilationDatabaseDefines,
-      includes
+      includes,
+      systemIncludes,
+      quoteIncludes
     )
   }
 
@@ -58,5 +68,7 @@ case class ParserConfig(
   systemIncludePathsCPP: mutable.LinkedHashSet[Path],
   definedSymbols: Map[String, String],
   definedSymbolsPerFile: Map[String, Map[String, String]],
-  includesPerFile: Map[String, mutable.LinkedHashSet[String]]
+  includesPerFile: Map[String, mutable.LinkedHashSet[String]],
+  systemIncludesPerFile: Map[String, mutable.LinkedHashSet[String]],
+  quoteIncludesPerFile: Map[String, mutable.LinkedHashSet[String]]
 )

@@ -113,10 +113,14 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
         )
         commandObjects.flatMap(_.defines()) shouldBe Set(
           ("SOMEDEFA", "With spaces, quotes and \\-es."),
-          ("SOMEDEFB", "\"With spaces, quotes and \\-es.\""),
+          ("SOMEDEFB", "With spaces, quotes and \\-es."),
           ("SOMEDEFC", "1")
         )
-        commandObjects.flatMap(_.includes()) shouldBe Set("/usr/include", "./include", "/home/user/project/includes")
+        commandObjects.flatMap(_.includes()) shouldBe Set(
+          "/usr/include",
+          "/home/user/llvm/build/include",
+          "/home/user/project/includes"
+        )
       }
     }
   }
@@ -136,6 +140,173 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
 
         val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
         commandObjects.flatMap(_.defines()) shouldBe Set(("PROMPT", "\"=> \""), ("PAIR", "a=b"), ("EMPTY", ""))
+      }
+    }
+  }
+
+  "Reading include directories" should {
+    "take `-I dir` as well as `-Idir`, and resolve a relative directory against the entry's directory" in {
+      val content =
+        """
+          |[
+          |  { "directory": "/home/user/build",
+          |    "arguments": ["/usr/bin/cc", "-I", "inc", "-Ijoined", "-I", "/abs/inc", "-I", "../up", "-c", "file.c"],
+          |    "file": "file.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
+        commandObjects.toList.flatMap(_.includes()) shouldBe List(
+          "/home/user/build/inc",
+          "/home/user/build/joined",
+          "/abs/inc",
+          "/home/user/up"
+        )
+      }
+    }
+  }
+
+  "Reading the include directories of an entry written on Windows" should {
+    "resolve them in its own spelling, the same on every host" in {
+      val content =
+        """
+          |[
+          |  { "directory": "C:\\src\\build",
+          |    "arguments": ["cl", "-Iinclude", "-I..\\shared", "-IC:/sdk/inc", "-I", "\\\\server\\share\\inc", "-c", "a.c"],
+          |    "file": "a.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val command = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands.head
+        command.includes().toList shouldBe List(
+          "C:\\src\\build\\include",
+          "C:\\src\\shared",
+          "C:\\sdk\\inc",
+          "\\\\server\\share\\inc"
+        )
+      }
+    }
+  }
+
+  "Reading defines from a command" should {
+    "keep an unquoted value, a one-letter name and `-D NAME` written as two words" in {
+      val content =
+        """
+          |[
+          |  { "directory": "/home/user/build",
+          |    "command": "/usr/bin/cc -DSZ=16 -DX=2 -D NAME='a b' -DFLAG -c t.c",
+          |    "file": "t.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val commandObjects = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands
+        commandObjects.toList
+          .flatMap(_.defines()) shouldBe List(("SZ", "16"), ("X", "2"), ("NAME", "a b"), ("FLAG", "1"))
+      }
+    }
+  }
+
+  "Reading a command written on Windows" should {
+    "split it by the Windows rules, which keep its backslashes" in {
+      val content =
+        """
+          |[
+          |  { "directory": "C:\\src",
+          |    "command": "C:\\tools\\clang.exe -IC:\\src\\include -DCFG=C:\\cfg\\a.h -D\"NAME=a b\" \"-IC:\\Program Files\\sdk\" -DQ=\\\"x\\\" -c a.c",
+          |    "file": "a.c" }
+          |]""".stripMargin
+
+      FileUtil.usingTemporaryFile("compile_commands.json") { commandJsonFile =>
+        Files.writeString(commandJsonFile, content)
+
+        val command = JSONCompilationDatabaseParser.parse(commandJsonFile.toString).get.commands.head
+        command.tokens() shouldBe List(
+          "C:\\tools\\clang.exe",
+          "-IC:\\src\\include",
+          "-DCFG=C:\\cfg\\a.h",
+          "-DNAME=a b",
+          "-IC:\\Program Files\\sdk",
+          "-DQ=\"x\"",
+          "-c",
+          "a.c"
+        )
+        command.defines().toList shouldBe List(("CFG", "C:\\cfg\\a.h"), ("NAME", "a b"), ("Q", "\"x\""))
+      }
+    }
+  }
+
+  "A define from the command of a compilation database" should {
+    "keep the statements and the array extent that use it" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        val code =
+          """
+            |int foo(int);
+            |int f(void) {
+            |  int b = 1;
+            |  foo(b + SZ);
+            |  char buf[SZ];
+            |  return buf[0];
+            |}
+            |""".stripMargin
+        Files.writeString(dir / "t.c", code)
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}", "command": "gcc -DSZ=16 -DFLAG=1 -c t.c -o t.o", "file": "t.c" } ]"""
+            .replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath(dir.toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        cpg.call.nameExact("foo").argument.code.l shouldBe List("b + SZ")
+        cpg.local.nameExact("buf").typeFullName.l shouldBe List("char[16]")
+      }
+    }
+  }
+
+  "Include directories from a compilation database" should {
+    "be searched as their flags say, `-iquote` for quoted includes only" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        // The headers lie outside the input path, so only the include directories can find them.
+        val headers = Map(
+          "inc/a.h"         -> "#define VA 1\n",
+          "sys/b.h"         -> "#define VB 2\n",
+          "quote/q.h"       -> "#define VQ 3\n",
+          "quote/q_angle.h" -> "#define VQA 4\n"
+        )
+        headers.foreach { case (rel, text) =>
+          val path = dir / rel
+          path.createWithParentsIfNotExists(createParents = true)
+          Files.writeString(path, text)
+        }
+        val src = dir / "src" / "main.c"
+        src.createWithParentsIfNotExists(createParents = true)
+        Files.writeString(
+          src,
+          """#include <a.h>
+            |#include <b.h>
+            |#include "q.h"
+            |#include <q_angle.h>
+            |int main(void) { return VA + VB + VQ + VQA; }
+            |""".stripMargin
+        )
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}",
+             |    "arguments": ["cc", "-I", "inc", "-isystem", "sys", "-iquote", "quote", "-c", "src/main.c"],
+             |    "file": "src/main.c" } ]""".stripMargin.replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath((dir / "src").toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        // A macro the preprocessor expanded is a call; one it never saw stays an identifier.
+        cpg.call.name("V.*").name.sorted.l shouldBe List("VA", "VB", "VQ")
+        cpg.identifier.nameExact("VQA").size shouldBe 1
       }
     }
   }
@@ -168,6 +339,62 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
         val cpg   = c2cpg.createCpg(config).get
         cpg.file.nameNot(FileTraversal.UNKNOWN, "<includes>").name.l shouldBe List("fileA.c")
         cpg.method.nameNot("<global>").name.l shouldBe List("main")
+      }
+    }
+  }
+
+  "A quoted include with a compilation database's `-iquote`, `-I` and `-isystem` directories" should {
+    "be searched in the includer's directory, then `-iquote`, `-I`, `-isystem`, and only then looked up by name" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        // h<n>.h is held by every place from the n-th of the search on; only the by-name lookup finds h5.h
+        val places = List("src" -> "SRC", "quote" -> "QUOTE", "inc" -> "INC", "sys" -> "SYS")
+        (1 to 4).foreach { header =>
+          places.drop(header - 1).foreach { case (place, tag) =>
+            val path = dir / place / s"h$header.h"
+            path.createWithParentsIfNotExists(createParents = true)
+            Files.writeString(path, s"#define H${header}_$tag 1\n")
+          }
+        }
+        val byName = dir / "src" / "other" / "h5.h"
+        byName.createWithParentsIfNotExists(createParents = true)
+        Files.writeString(byName, "#define H5_BY_NAME 1\n")
+        // an angle include skips the includer's directory and `-iquote`
+        Seq("src", "quote", "inc").foreach { place =>
+          Files.writeString(dir / place / "h6.h", s"#define H6_${place.toUpperCase} 1\n")
+        }
+        val src = dir / "src" / "main.c"
+        Files.writeString(
+          src,
+          """#include "h1.h"
+            |#include "h2.h"
+            |#include "h3.h"
+            |#include "h4.h"
+            |#include "h5.h"
+            |#include <h6.h>
+            |int main(void) {
+            |  return H1_SRC + H2_QUOTE + H3_INC + H4_SYS + H5_BY_NAME + H6_INC + H1_QUOTE + H2_INC + H6_SRC;
+            |}
+            |""".stripMargin
+        )
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}",
+             |    "arguments": ["cc", "-iquote", "quote", "-I", "inc", "-isystem", "sys", "-c", "src/main.c"],
+             |    "file": "src/main.c" } ]""".stripMargin.replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath((dir / "src").toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        // A macro the preprocessor expanded is a call; one it never saw stays an identifier.
+        cpg.call.name("H[0-9]_.*").name.sorted.l shouldBe List(
+          "H1_SRC",
+          "H2_QUOTE",
+          "H3_INC",
+          "H4_SYS",
+          "H5_BY_NAME",
+          "H6_INC"
+        )
+        cpg.identifier.name("H[0-9]_.*").name.sorted.l shouldBe List("H1_QUOTE", "H2_INC", "H6_SRC")
       }
     }
   }

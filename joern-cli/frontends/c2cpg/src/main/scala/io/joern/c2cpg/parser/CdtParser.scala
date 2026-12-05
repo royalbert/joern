@@ -10,7 +10,13 @@ import org.eclipse.cdt.core.dom.ast.gnu.c.GCCLanguage
 import org.eclipse.cdt.core.dom.ast.gnu.cpp.GPPLanguage
 import org.eclipse.cdt.core.dom.ast.{IASTPreprocessorStatement, IASTTranslationUnit}
 import org.eclipse.cdt.core.model.ILanguage
-import org.eclipse.cdt.core.parser.{DefaultLogService, FileContent, IncludeFileContentProvider, ScannerInfo}
+import org.eclipse.cdt.core.parser.{
+  DefaultLogService,
+  ExtendedScannerInfo,
+  FileContent,
+  IncludeFileContentProvider,
+  ScannerInfo
+}
 import org.slf4j.LoggerFactory
 
 import java.nio.file.{Files, Path, Paths}
@@ -165,12 +171,26 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
     } else {
       parserConfig.systemIncludePathsC
     }
-    val fileSpecificDefines  = parserConfig.definedSymbolsPerFile.getOrElse(file.toString, Map.empty)
-    val fileSpecificIncludes = parserConfig.includesPerFile.getOrElse(file.toString, mutable.LinkedHashSet.empty)
-    new ScannerInfo(
-      (parserConfig.definedSymbols ++ fileSpecificDefines).asJava,
-      fileSpecificIncludes.toArray ++ (parserConfig.userIncludePaths ++ additionalIncludes).map(_.toString).toArray
-    )
+    val key                  = file.toString
+    val fileSpecificDefines  = parserConfig.definedSymbolsPerFile.getOrElse(key, Map.empty)
+    val fileSpecificIncludes = parserConfig.includesPerFile.getOrElse(key, mutable.LinkedHashSet.empty)
+    val fileSystemIncludes   = parserConfig.systemIncludesPerFile.getOrElse(key, mutable.LinkedHashSet.empty)
+    val fileQuoteIncludes    = parserConfig.quoteIncludesPerFile.getOrElse(key, mutable.LinkedHashSet.empty)
+    // As GCC searches them: `-I`, then `-isystem`, then the system directories.
+    val defines      = (parserConfig.definedSymbols ++ fileSpecificDefines).asJava
+    val includePaths = fileSpecificIncludes.toArray ++ parserConfig.userIncludePaths.map(_.toString).toArray ++
+      fileSystemIncludes.toArray ++ additionalIncludes.map(_.toString).toArray
+    if (fileQuoteIncludes.isEmpty) new ScannerInfo(defines, includePaths)
+    else {
+      // `-iquote` directories are CDT's local include paths, which it searches for `#include "..."` only.
+      new ExtendedScannerInfo(
+        defines,
+        includePaths,
+        Array.empty[String],
+        Array.empty[String],
+        fileQuoteIncludes.toArray
+      )
+    }
   }
 
   def parse(file: Path, language: ILanguage, accumulator: AstCreationPass.Accumulator): Option[IASTTranslationUnit] = {
