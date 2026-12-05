@@ -1,6 +1,5 @@
 package io.joern.c2cpg.parser
 
-import io.joern.c2cpg.C2Cpg.DefaultIgnoredFolders
 import io.joern.c2cpg.Config
 import io.joern.x2cpg.SourceFiles
 import io.shiftleft.semanticcpg.utils.FileUtil.*
@@ -16,7 +15,7 @@ class HeaderFileFinder(config: Config) {
     .determine(
       config.inputPath,
       FileDefaults.HeaderFileExtensions,
-      ignoredDefaultRegex = Option(DefaultIgnoredFolders),
+      ignoredDefaultRegex = Option(config.defaultIgnoredFilesRegex),
       ignoredFilesRegex = Option(config.ignoredFilesRegex),
       ignoredFilesPath = Option(config.ignoredFiles)
     )

@@ -1,6 +1,5 @@
 package io.joern.c2cpg.passes
 
-import io.joern.c2cpg.C2Cpg.DefaultIgnoredFolders
 import io.joern.c2cpg.Config
 import io.joern.c2cpg.parser.CdtParser
 import io.joern.c2cpg.parser.FileDefaults
@@ -48,7 +47,7 @@ class PreprocessorPass(config: Config) {
       .determine(
         config.inputPath,
         FileDefaults.SourceFileExtensions,
-        ignoredDefaultRegex = Option(DefaultIgnoredFolders),
+        ignoredDefaultRegex = Option(config.defaultIgnoredFilesRegex),
         ignoredFilesRegex = Option(config.ignoredFilesRegex),
         ignoredFilesPath = Option(config.ignoredFiles)
       )
@@ -61,7 +60,7 @@ class PreprocessorPass(config: Config) {
           .filterFiles(
             db.commands.map(_.compiledFile()).toList,
             config.inputPath,
-            ignoredDefaultRegex = Option(DefaultIgnoredFolders),
+            ignoredDefaultRegex = Option(config.defaultIgnoredFilesRegex),
             ignoredFilesRegex = Option(config.ignoredFilesRegex),
             ignoredFilesPath = Option(config.ignoredFiles)
           )

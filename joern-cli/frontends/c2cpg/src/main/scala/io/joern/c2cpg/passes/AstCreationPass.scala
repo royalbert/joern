@@ -134,7 +134,7 @@ class AstCreationPass(
       .determine(
         config.inputPath,
         fileExtensions,
-        ignoredDefaultRegex = Option(C2Cpg.DefaultIgnoredFolders),
+        ignoredDefaultRegex = Option(config.defaultIgnoredFilesRegex),
         ignoredFilesRegex = Option(config.ignoredFilesRegex),
         ignoredFilesPath = Option(config.ignoredFiles)
       )
@@ -160,7 +160,7 @@ class AstCreationPass(
           .filterFiles(
             filteredFiles,
             config.inputPath,
-            ignoredDefaultRegex = Option(C2Cpg.DefaultIgnoredFolders),
+            ignoredDefaultRegex = Option(config.defaultIgnoredFilesRegex),
             ignoredFilesRegex = Option(config.ignoredFilesRegex),
             ignoredFilesPath = Option(config.ignoredFiles)
           )

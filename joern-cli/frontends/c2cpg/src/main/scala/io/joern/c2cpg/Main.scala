@@ -15,7 +15,9 @@ final case class Config(
   skipFunctionBodies: Boolean = false,
   withPreprocessedFiles: Boolean = false,
   compilationDatabaseFilename: Option[String] = None,
-  override val genericConfig: X2CpgConfig.GenericConfig = X2CpgConfig.GenericConfig()
+  // `--no-default-exclude` clears the default list, as in the other front ends
+  override val genericConfig: X2CpgConfig.GenericConfig =
+    X2CpgConfig.GenericConfig(defaultIgnoredFilesRegex = C2Cpg.DefaultIgnoredFolders)
 ) extends X2CpgConfig[Config] {
 
   override def withGenericConfig(value: X2CpgConfig.GenericConfig): Config = copy(genericConfig = value)
