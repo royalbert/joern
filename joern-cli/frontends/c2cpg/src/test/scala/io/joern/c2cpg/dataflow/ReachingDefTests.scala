@@ -5,6 +5,8 @@ import io.joern.dataflowengineoss.language.*
 import io.joern.dataflowengineoss.passes.reachingdef.ReachingDefFlowGraph
 import io.shiftleft.codepropertygraph.generated.nodes.Identifier
 import io.shiftleft.semanticcpg.language.*
+import org.scalatest.concurrent.TimeLimits.failAfter
+import org.scalatest.time.SpanSugar.*
 
 class ReachingDefTests extends DataFlowCodeToCpgSuite {
 
@@ -180,6 +182,27 @@ class ReachingDefTests extends DataFlowCodeToCpgSuite {
       sink.reachableByFlows(source).map(flowToResultPairs).l shouldBe List(
         List(("n - 1", 4), ("n = n - 1", 4), ("n > 0", 3), ("return n;", 6))
       )
+    }
+  }
+
+  "ReachingDefTest6" should {
+    val cpg = code(s"""
+      |void foo() {
+      | bar(${List.fill(20000)("0").mkString(", ")});
+      |}
+      |""".stripMargin)
+
+    "build the flow graph of a stub with 20,000 parameters within two seconds" in {
+      val barMethod = cpg.method("bar").head
+      val params    = barMethod.parameter.sortBy(_.index).l
+      val outputs   = params.map(_.asOutput.head)
+      params.size shouldBe 20000
+
+      val flowGraph = failAfter(2.seconds) { new ReachingDefFlowGraph(barMethod) }
+      flowGraph.pred(params.head) shouldBe List(barMethod)
+      params.zip(params.tail).foreach { case (param, next) => flowGraph.succ(param) shouldBe List(next) }
+      outputs.zip(outputs.tail).foreach { case (output, next) => flowGraph.pred(next) shouldBe List(output) }
+      flowGraph.succ(outputs.last) shouldBe List(barMethod.methodReturn)
     }
   }
 }
