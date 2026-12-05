@@ -552,7 +552,7 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "S.+:S(S&)<const>",
         "S.+:S(const S&)<const>",
         "S.char*:char*()",
-        "S.char*:const char*()"
+        "S.const char*:const char*()"
       )
     }
   }
@@ -701,6 +701,34 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "b.f()" -> List("A.f:void()"),
         "c.f()" -> List("A<T*>.f:void()"),
         "d.f()" -> List("A<char>.f:void()")
+      )
+    }
+  }
+
+  "Functions of one name in two files' unnamed namespaces, or taking a type of one" should {
+    val cpg = code(
+      """
+        |namespace { struct P { int a; }; int helper(unsigned long x) { return 1; } }
+        |void q(P p) {}
+        |int ga(unsigned long v) { q(P()); return helper(v); }
+        |""".stripMargin,
+      "a.cpp"
+    ).moreCode(
+      """
+        |namespace { struct P { long b; }; int helper(unsigned long x) { return 2; } }
+        |void q(P p) {}
+        |int gb(unsigned long v) { q(P()); return helper(v); }
+        |""".stripMargin,
+      "b.cpp"
+    )
+
+    "link each file's calls to its own file's functions" in {
+      // the second file's calls take its functions' full names (`<anonymous>.helper<duplicate>0`)
+      cpg.call.name("helper.*", "q.*").l.map(call => call.file.name.head -> call.callee.filename.l) shouldBe List(
+        "a.cpp" -> List("a.cpp"),
+        "a.cpp" -> List("a.cpp"),
+        "b.cpp" -> List("b.cpp"),
+        "b.cpp" -> List("b.cpp")
       )
     }
   }
@@ -923,6 +951,39 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "h:void(Arr<int>,Arr<int,5>,Arr<int,4,0>)"
       )
       cpg.call.nameExact("f", "g", "h").callee.isExternal.l shouldBe List(false, false, false)
+    }
+  }
+
+  "A conversion function declared through a typedef, members of local classes, and a function of an unnamed namespace" should {
+    val cpg = code(
+      """
+        |typedef unsigned long ulong_t;
+        |struct S { operator ulong_t() const; };
+        |S::operator unsigned long() const { return 0; }
+        |int a() { struct L { int m() { return 1; } }; L l; return l.m(); }
+        |int b(int x) { struct L { int m() { return 2; } }; L l; return l.m(); }
+        |namespace { int helper(int x) { return x; } }
+        |int c() { return helper(1); }
+        |""".stripMargin,
+      "a.cpp"
+    ).moreCode("int helper(int x) { return x * 2; }\n", "c.cpp")
+      .moreCode("int helper(int x);\nint d() { return helper(3); }\n", "d.cpp")
+
+    "give each function one name of its own, and link the calls to it" in {
+      cpg.method.isExternal(false).fullName("S\\..*|.*\\.L\\..*|.*helper.*").fullName.sorted.l shouldBe List(
+        "<anonymous>.helper:int(int)",
+        "S.unsigned long:unsigned long()<const>",
+        "a().L.m:int()",
+        "b(int).L.m:int()",
+        "helper:int(int)"
+      )
+      cpg.call
+        .nameExact("helper")
+        .l
+        .map(call => call.code -> call.callee.filename.l.zip(call.callee.lineNumber.l)) shouldBe List(
+        "helper(1)" -> List(("a.cpp", 7)),
+        "helper(3)" -> List(("c.cpp", 1))
+      )
     }
   }
 
@@ -1186,6 +1247,10 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         (s"N.v<duplicate>0:$signature", "v.h")
       )
       cpg.call.nameExact("v").callee.map(m => (m.filename, m.lineNumber)).l shouldBe List(("v.cpp", Some(4)))
+    }
+
+    "name the members of a class local to the source's definition by that function" in {
+      cpg.method.nameExact("put").isExternal(false).fullName.l shouldBe List("N.v(N.E,char*(*)()).Out.put:int(int)")
     }
   }
 
