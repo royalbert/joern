@@ -82,9 +82,9 @@ class Cpp17FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
       val List(c1Block, c2Block) = cpg.call.argument(2).isBlock.l
 
       val List(c1ConstructorCall) = c1Block.astChildren.isCall.nameNot(Operators.assignment).l
-      c1ConstructorCall.methodFullName shouldBe "MyContainer.MyContainer:void(int)"
+      c1ConstructorCall.methodFullName shouldBe "MyContainer.MyContainer:void(T)"
       c1ConstructorCall.name shouldBe "MyContainer"
-      c1ConstructorCall.signature shouldBe "void(int)"
+      c1ConstructorCall.signature shouldBe "void(T)"
       c1ConstructorCall.argument.code.l shouldBe List("&<tmp>0", "1")
 
       val List(c2ConstructorCall) = c2Block.astChildren.isCall.nameNot(Operators.assignment).l

@@ -724,12 +724,12 @@ class CallTests extends C2CpgSuite {
         "test.cpp"
       )
       val List(method) = cpg.method.nameExact("+").l
-      method.fullName shouldBe "+:int(A&,A&)"
+      method.fullName shouldBe "+:int(const A&,const A&)"
 
       val List(call) = cpg.call.codeExact("a + b").l
       call.name shouldBe Operators.addition
-      call.methodFullName shouldBe "+:int(A&,A&)"
-      call.signature shouldBe "int(A&,A&)"
+      call.methodFullName shouldBe "+:int(const A&,const A&)"
+      call.signature shouldBe "int(const A&,const A&)"
       call.typeFullName shouldBe "int"
       call.dispatchType shouldBe DispatchTypes.STATIC_DISPATCH
       call.callee.l shouldBe List(method)
@@ -813,7 +813,7 @@ class CallTests extends C2CpgSuite {
         "test.cpp"
       )
       val List(plus, index) = cpg.typeDecl.nameExact("Fn").method.l
-      plus.fullName shouldBe "Fn.+:int(Fn&)<const>"
+      plus.fullName shouldBe "Fn.+:int(const Fn&)<const>"
       index.fullName shouldBe "Fn.[]:int(int)"
 
       val List(plusCall) = cpg.call.codeExact("f.operator+(f)").l
@@ -842,7 +842,7 @@ class CallTests extends C2CpgSuite {
         "test.cpp"
       )
       val List(method) = cpg.method.nameExact("+").l
-      method.fullName shouldBe "+:int(A&,A&)"
+      method.fullName shouldBe "+:int(const A&,const A&)"
       method.isExternal shouldBe false
 
       val List(call) = cpg.call.codeExact("operator+(a, b)").l

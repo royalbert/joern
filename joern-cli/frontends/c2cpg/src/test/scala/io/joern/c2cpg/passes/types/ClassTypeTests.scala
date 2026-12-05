@@ -174,7 +174,7 @@ class ClassTypeTests extends C2CpgSuite(FileDefaults.CppExt) {
           |    ): Bar::Foo(a, b) {}
           |}""".stripMargin)
       val List(constructor) = cpg.typeDecl.nameExact("FooT").method.isConstructor.l
-      constructor.signature shouldBe "void(std.string&,Bar.SomeClass&)"
+      constructor.signature shouldBe "void(const std.string&,const Bar.SomeClass&)"
       // the base subobject of `this` is constructed; there is no temporary to construct into
       constructor.block.astChildren.isCall.code.l shouldBe List("Bar::Foo(a, b)")
       val List(thisP, p1, p2) = constructor.parameter.l
@@ -205,11 +205,11 @@ class ClassTypeTests extends C2CpgSuite(FileDefaults.CppExt) {
       del.name shouldBe "delete"
       del.fullName shouldBe "Foo.delete:void(void*)"
       eq.name shouldBe "=="
-      eq.fullName shouldBe "Foo.==:bool(Foo&,Foo&)"
+      eq.fullName shouldBe "Foo.==:bool(const Foo&,const Foo&)"
       plus.name shouldBe "+"
-      plus.fullName shouldBe "Foo.+:Foo&(Foo&,Foo&)"
+      plus.fullName shouldBe "Foo.+:Foo&(const Foo&,const Foo&)"
       apply.name shouldBe "()"
-      apply.fullName shouldBe "Foo.():Foo&(Foo&)"
+      apply.fullName shouldBe "Foo.():Foo&(const Foo&)"
       idx.name shouldBe "[]"
       idx.fullName shouldBe "Foo.[]:Foo&(int)"
     }

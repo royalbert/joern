@@ -140,10 +140,18 @@ trait AstForExpressionsCreator { this: AstCreator =>
     val op        = OperatorMap.getOrElse(bin.getOperator, Defines.OperatorUnknown)
     val callNode_ = resolvedFreeOperator(bin) match {
       case Some(overload) =>
-        val signature = safeCdtCall(overload.getType)
-          .map(functionTypeToSignature)
-          .getOrElse(X2CpgDefines.UnresolvedSignature)
-        val name =
+        // an operator template's instance is named as the template, as the call of a function template's instance is
+        val parameters = overload match {
+          case instance: ICPPFunctionInstance =>
+            safeCdtCall(instance.getType).map(functionInstanceToSignature(instance, _))
+          case member if templateMember(member).isDefined =>
+            templateMember(member)
+              .flatMap(templateSide => safeCdtCall(templateSide.getType))
+              .map(functionTypeToSignature)
+          case _ => safeCdtCall(overload.getType).map(functionTypeToSignature)
+        }
+        val signature = parameters.getOrElse(X2CpgDefines.UnresolvedSignature)
+        val name      =
           stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(overload.getQualifiedName.mkString("."))))
         callNode(
           bin,
@@ -253,6 +261,12 @@ trait AstForExpressionsCreator { this: AstCreator =>
               function match {
                 case functionInstance: ICPPFunctionInstance =>
                   functionInstanceToSignature(functionInstance, functionType)
+                case member if templateMember(member).isDefined =>
+                  functionTypeToSignature(
+                    templateMember(member)
+                      .flatMap(templateSide => safeCdtCall(templateSide.getType))
+                      .getOrElse(functionType)
+                  )
                 case _ => functionTypeToSignature(functionType)
               }
             }
@@ -279,12 +293,15 @@ trait AstForExpressionsCreator { this: AstCreator =>
             val instanceAst = astForExpression(fieldRefExpr.getFieldOwner)
             val args        = call.getArguments.toList.map(a => astForNode(a))
 
-            val method    = fieldRefExpr.getFieldName.getBinding.asInstanceOf[ICPPMethod]
-            val constFlag = safeCdtCall(method.getType).map(constSuffix).getOrElse("")
+            val method = fieldRefExpr.getFieldName.getBinding.asInstanceOf[ICPPMethod]
+            // a member of a class template instance is called as the template's member
+            val target    = templateMember(method).getOrElse(method)
+            val constFlag = safeCdtCall(target.getType).map(constSuffix).getOrElse("")
             // TODO This wont do if the name is a reference.
             val name =
               stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.toString)))
-            val signature     = s"${functionTypeToSignature(functionType)}$constFlag"
+            val targetType = if (target eq method) functionType else safeCdtCall(target.getType).getOrElse(functionType)
+            val signature  = s"${functionTypeToSignature(targetType)}$constFlag"
             val classFullName = safeGetType(fieldRefExpr.getFieldOwnerType)
             val fullName      = s"$classFullName.$name:$signature"
 
@@ -308,8 +325,12 @@ trait AstForExpressionsCreator { this: AstCreator =>
             astForCppCallExpressionUntyped(call)
         }
       case Some(classType: ICPPClassType) if safeGetEvaluation(call).exists(_.isInstanceOf[EvalFunctionCall]) =>
-        val evaluation        = call.getEvaluation.asInstanceOf[EvalFunctionCall]
-        val functionType      = safeCdtCall(evaluation.getOverload.getType)
+        val evaluation = call.getEvaluation.asInstanceOf[EvalFunctionCall]
+        // an operator of a class template instance is called as the template's
+        val functionType =
+          safeCdtCall(evaluation.getOverload).flatMap(overload =>
+            safeCdtCall(templateMember(overload).getOrElse(overload).getType)
+          )
         val functionSignature = functionType.map(functionTypeToSignature).getOrElse(X2CpgDefines.UnresolvedSignature)
         val name              = Defines.OperatorCall
         classType match {
@@ -363,6 +384,42 @@ trait AstForExpressionsCreator { this: AstCreator =>
             createCallAst(callCpgNode, args, base = Some(instanceAst), receiver = Some(instanceAst))
         }
       case _ => astForCppCallExpressionUntyped(call)
+    }
+  }
+
+  /** The member of a class template that a member of one of its instances is, whose METHOD a call of it links to: a
+    * call of `put` on a `Box<int>` calls `Box<T>::put`, named `Box.put:void(const T&)`, as a call of a function
+    * template's instance is named as the template. `None` for any other function.
+    */
+  private def templateMember(function: ICPPFunction, depth: Int = 0): Option[ICPPFunction] = function match {
+    // an instance of a member template of a class template instance (`c.take(d)` with `Box<int>& c`) calls the class
+    // template's member template; an instance of any other function template is named from its template elsewhere
+    case instance: ICPPTemplateInstance if depth < 8 =>
+      safeCdtCall(instance.getSpecializedBinding)
+        .collect {
+          case member: ICPPFunction if member.isInstanceOf[ICPPSpecialization] => member
+        }
+        .map(member => templateMember(member, depth + 1).getOrElse(member))
+    case specialization: ICPPSpecialization if depth < 8 =>
+      safeCdtCall(specialization.getSpecializedBinding).collect { case member: ICPPFunction => member }.map { member =>
+        templateMember(member, depth + 1).getOrElse(member)
+      }
+    case _ => None
+  }
+
+  /** The signature of the constructor a construction calls, as that constructor's METHOD has it (for a constructor of a
+    * class template instance, the template's), from the constructor CDT resolves for one of `nodes`; `None` where it
+    * resolves none, and the call keeps the signature its arguments' types give.
+    */
+  protected def constructorCallSignature(nodes: IASTNode*): Option[String] = {
+    val bindings = nodes.iterator.flatMap {
+      case owner: IASTImplicitNameOwner =>
+        safeCdtCall(owner.getImplicitNames.toSeq).getOrElse(Seq.empty).flatMap(name => safeGetBinding(name))
+      case name: IASTName => safeGetBinding(name).toSeq
+      case _              => Seq.empty
+    }
+    bindings.collectFirst { case constructor: ICPPConstructor => constructor }.flatMap { constructor =>
+      safeCdtCall(templateMember(constructor).getOrElse(constructor).getType).map(constructorTypeToSignature)
     }
   }
 
@@ -665,7 +722,8 @@ trait AstForExpressionsCreator { this: AstCreator =>
       } else {
         val constructorCallName = shortName(typeId.getDeclSpecifier)
         val typeFullName        = fullName(typeId.getDeclSpecifier)
-        val signature           = s"${Defines.Void}(${initializerSignature(newExpression)})"
+        val signature           =
+          constructorCallSignature(newExpression).getOrElse(s"${Defines.Void}(${initializerSignature(newExpression)})")
         val fullNameWithSig     = s"$typeFullName.$constructorCallName:$signature"
         val constructorCallCode = code(newExpression)
         val args                = astsForConstructorInitializer(newExpression.getInitializer)
@@ -757,7 +815,8 @@ trait AstForExpressionsCreator { this: AstCreator =>
         val typeId              = constructorExpression.getDeclSpecifier
         val constructorCallName = shortName(typeId)
         val typeFullName        = typeForDeclSpecifier(typeId)
-        val signature           = s"${Defines.Void}(${initializerSignature(constructorExpression)})"
+        val signature           = constructorCallSignature(constructorExpression)
+          .getOrElse(s"${Defines.Void}(${initializerSignature(constructorExpression)})")
         val fullNameWithSig     = s"$typeFullName.$constructorCallName:$signature"
         val constructorCallCode = code(constructorExpression)
         val args                = astsForConstructorInitializer(constructorExpression.getInitializer)

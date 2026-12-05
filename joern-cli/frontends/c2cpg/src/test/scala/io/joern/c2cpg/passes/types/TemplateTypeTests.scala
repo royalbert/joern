@@ -100,11 +100,11 @@ class TemplateTypeTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt) {
        |""".stripMargin)
       inside(cpg.method.nameNot("<global>").internal.l) { case List(x, y) =>
         x.name shouldBe "x"
-        x.fullName shouldBe "x:void(T,U)"
-        x.signature shouldBe "void(T,U)"
+        x.fullName shouldBe "x:void(@T0,@T1)"
+        x.signature shouldBe "void(@T0,@T1)"
         y.name shouldBe "y"
-        y.fullName shouldBe "y:void(T,U)"
-        y.signature shouldBe "void(T,U)"
+        y.fullName shouldBe "y:void(@T0,@T1)"
+        y.signature shouldBe "void(@T0,@T1)"
       }
     }
 

@@ -44,7 +44,7 @@ class FunctionLocalTypeTests extends C2CpgSuite {
     }
 
     "carry its member function, with a body" in {
-      inside(cpg.typeDecl.nameExact("Local").method.fullNameExact("Local.copyIn:void(char*,int)").l) {
+      inside(cpg.typeDecl.nameExact("Local").method.fullNameExact("Local.copyIn:void(const char*,int)").l) {
         case List(copyIn) =>
           copyIn.isExternal shouldBe false
           copyIn.body.astChildren.size should be > 0
@@ -54,7 +54,7 @@ class FunctionLocalTypeTests extends C2CpgSuite {
 
     "make the code inside that member function body reachable" in {
       cpg.call.nameExact("memcpy").method.fullName.l.sorted shouldBe
-        List("AtFileScope.copyIn:void(char*,int)", "Local.copyIn:void(char*,int)")
+        List("AtFileScope.copyIn:void(const char*,int)", "Local.copyIn:void(const char*,int)")
     }
 
     "hang the TYPE_DECL off the enclosing function body, just like a function-local enum" in {
@@ -84,7 +84,7 @@ class FunctionLocalTypeTests extends C2CpgSuite {
         atFileScope.isExternal shouldBe false
         atFileScope.filename shouldBe "test.cpp"
         atFileScope.member.name.l shouldBe List("buf")
-        atFileScope.method.fullName.l should contain("AtFileScope.copyIn:void(char*,int)")
+        atFileScope.method.fullName.l should contain("AtFileScope.copyIn:void(const char*,int)")
         atFileScope.astParent.label shouldBe NodeTypes.METHOD
       }
     }

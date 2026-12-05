@@ -2,8 +2,10 @@ package io.joern.c2cpg.astcreation
 
 import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.*
+import org.eclipse.cdt.core.dom.ast.c.ICQualifierType
 import org.eclipse.cdt.core.dom.ast.cpp.*
 import org.eclipse.cdt.core.dom.ast.gnu.c.ICASTKnRFunctionDeclarator
+import org.eclipse.cdt.internal.core.dom.parser.c.ICInternalBinding
 import org.eclipse.cdt.internal.core.dom.parser.cpp.*
 import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.*
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
@@ -197,8 +199,14 @@ trait TypeNameProvider { this: AstCreator =>
   protected def functionInstanceToSignature(function: ICPPFunctionInstance, tpe: IFunctionType): String = {
     safeCdtCall(function.getSpecializedBinding) match {
       case Some(binding: ICPPFunctionTemplate) =>
-        val returnType     = cleanType(safeGetType(tpe.getReturnType))
-        val parameterTypes = binding.getParameters.map(t => cleanType(safeGetType(t.getType)))
+        // named as the template's METHOD, whose return may depend on a template parameter as its parameters do
+        val returnType =
+          if (hasDeducedReturnType(binding)) cleanType(safeGetType(tpe.getReturnType))
+          else safeCdtCall(binding.getType.getReturnType).map(signatureType).getOrElse(Defines.Any)
+        val parameterTypes =
+          binding.getParameters.map(parameter =>
+            safeCdtCall(parameter.getType).map(signatureType).getOrElse(Defines.Any)
+          )
         val variadicString = variadicStringForFunction(tpe)
         StringUtils.normalizeSpace(s"$returnType(${parameterTypes.mkString(",")}$variadicString)")
       case _ => functionTypeToSignature(tpe)
@@ -206,10 +214,572 @@ trait TypeNameProvider { this: AstCreator =>
   }
 
   protected def functionTypeToSignature(tpe: IFunctionType): String = {
-    val returnType     = cleanType(safeGetType(tpe.getReturnType))
-    val parameterTypes = tpe.getParameterTypes.map(t => cleanType(safeGetType(t)))
+    val returnType     = signatureType(tpe.getReturnType)
+    val parameterTypes = tpe.getParameterTypes.map(signatureType)
     val variadicString = variadicStringForFunction(tpe)
     StringUtils.normalizeSpace(s"$returnType(${parameterTypes.mkString(",")}$variadicString)")
+  }
+
+  /** Whether a function template declares its return type as `auto` or `decltype(auto)` without a trailing return type.
+    * CDT deduces such a type from the template's body, which it may not understand, and the deduced type of an instance
+    * may differ, so a signature does not name it.
+    */
+  protected def hasDeducedReturnType(function: ICPPFunctionTemplate): Boolean = {
+    function match {
+      case internal: ICPPInternalBinding =>
+        val nodes = Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+        nodes.flatMap(enclosingFunctionDeclarator).exists { declarator =>
+          val specifier = declarator.getParent match {
+            case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+            case simple: IASTSimpleDeclaration      => Option(simple.getDeclSpecifier)
+            case _                                  => None
+          }
+          val placeholder = specifier.exists {
+            case simple: IASTSimpleDeclSpecifier =>
+              simple.getType == IASTSimpleDeclSpecifier.t_auto ||
+              simple.getType == IASTSimpleDeclSpecifier.t_decltype_auto
+            case _ => false
+          }
+          val trailing = declarator match {
+            case cpp: ICPPASTFunctionDeclarator => cpp.getTrailingReturnType != null
+            case _                              => false
+          }
+          placeholder && !trailing
+        }
+      case _ => false
+    }
+  }
+
+  private def enclosingFunctionDeclarator(node: IASTNode): Option[IASTFunctionDeclarator] = {
+    Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(8).collectFirst {
+      case declarator: IASTFunctionDeclarator if !declarator.getParent.isInstanceOf[IASTDeclarator] => declarator
+    }
+  }
+
+  /** A constructor's signature, as its METHOD's signature writes it: `void` and its parameter types. */
+  protected def constructorTypeToSignature(tpe: IFunctionType): String = {
+    val parameterTypes = tpe.getParameterTypes.map(signatureType)
+    StringUtils.normalizeSpace(s"${Defines.Void}(${parameterTypes.mkString(",")}${variadicStringForFunction(tpe)})")
+  }
+
+  private def signatureType(tpe: IType): String = signatureTypeName(tpe).getOrElse(cleanType(safeGetType(tpe)))
+
+  /** A type as a function's signature, and so a C++ function's full name, writes it, so that two functions get two
+    * names and one function one: each typedef replaced by the type it names, template arguments and the qualifiers
+    * below the top level kept (`f(const void*)` and `f(void*)`, `f(Box<int>*)` and `f(Box<float>*)` are different
+    * functions), and the type's own cv-qualifiers left out, as they are not part of a function's type ([dcl.fct]/5:
+    * `f(int* const)` and `f(int*)` are one). A typedef of an anonymous struct, union or enum keeps its name, the only
+    * name its type has. `None` where CDT cannot name a part of the type.
+    */
+  protected def signatureTypeName(tpe: IType): Option[String] =
+    safeCdtCall(renderedSignatureType(tpe, "", NoQualifiers, top = true, depth = 0)).flatten.filter(_.nonEmpty)
+
+  /** A parameter type as written (CDT's text for it), as a signature writes it, for a type CDT cannot resolve: the
+    * spelling a file that resolves it gives (`std.vector<unsigned char>&` for `std::vector<unsigned char>& a`), as far
+    * as the text tells, with the parameter's own cv-qualifiers left out. `None` where the text names no type.
+    */
+  protected def declaredSignatureTypeName(text: String): Option[String] = {
+    val words      = compactTypeText(BasicTypeNames.normalize(text)).split(' ').toSeq
+    val typeText   = joinedTypeParts(words.filterNot(ElaboratedKeywords.contains))
+    val withoutOwn =
+      if (!typeText.exists("*&([".contains(_))) {
+        joinedTypeParts(typeText.split(' ').toSeq.filterNot(word => word == "const" || word == "volatile"))
+      } else {
+        // the qualifiers that end the text after the last pointer are the parameter's own
+        val last = typeText.lastIndexOf('*')
+        if (last >= 0 && !typeText.substring(last).exists("&)]".contains(_))) {
+          typeText.replaceAll("(\\s*\\b(const|volatile|restrict)\\b)+$", "")
+        } else typeText
+      }
+    Option(withoutOwn).filter(isNameText)
+  }
+
+  private val ElaboratedKeywords = Set("struct", "class", "union", "enum", "typename")
+
+  private final case class Qualifiers(const: Boolean, volatile: Boolean, restrict: Boolean) {
+    def and(other: Qualifiers): Qualifiers =
+      Qualifiers(const || other.const, volatile || other.volatile, restrict || other.restrict)
+    def words: Seq[String] =
+      Seq(Option.when(const)("const"), Option.when(volatile)("volatile"), Option.when(restrict)("restrict")).flatten
+  }
+
+  private val NoQualifiers = Qualifiers(const = false, volatile = false, restrict = false)
+
+  /** Renders `tpe` around `declarator`, the abstract declarator built so far from the outside in, as C writes it:
+    * `int(*)[3]` is a pointer to an array, `void(*)(int)` a pointer to a function. `qualifiers` are the cv-qualifiers
+    * met above `tpe` that apply to it (from a typedef or a qualified type), `top` whether `tpe` is still the type
+    * itself, whose own qualifiers are left out.
+    */
+  private def renderedSignatureType(
+    tpe: IType,
+    declarator: String,
+    qualifiers: Qualifiers,
+    top: Boolean,
+    depth: Int
+  ): Option[String] = {
+    def below(inner: IType, innerDeclarator: String, innerQualifiers: Qualifiers = NoQualifiers): Option[String] =
+      renderedSignatureType(inner, innerDeclarator, innerQualifiers, top = false, depth + 1)
+    def around(inner: IType, operator: String): String =
+      if (isFunctionOrArray(inner)) s"($operator)" else operator
+    def leaf(name: String): String             = joinedTypeParts(qualifiers.words :+ name :+ declarator)
+    def own(qualified: Qualifiers): Qualifiers = if (top) NoQualifiers else qualifiers.and(qualified)
+    if (depth > 32) None
+    else
+      tpe match {
+        case _: ISemanticProblem                              => None
+        case typedef: ITypedef if namesAnonymousType(typedef) => typeBindingName(typedef, depth).map(leaf)
+        case OperatorTypedef(specifier, typeName)             =>
+          val added =
+            if (top) NoQualifiers else Qualifiers(specifier.isConst, specifier.isVolatile, specifier.isRestrict)
+          Some(joinedTypeParts(qualifiers.and(added).words :+ typeName :+ declarator))
+        case typedef: ITypedef =>
+          vectorSize(typedef) match {
+            // CDT gives a vector typedef its element type; the vector is another type
+            case Some(size) =>
+              renderedSignatureType(typedef.getType, "", qualifiers, top, depth + 1).map { element =>
+                joinedTypeParts(Seq(element, s"__attribute__((vector_size($size)))", declarator))
+              }
+            case None => renderedSignatureType(typedef.getType, declarator, qualifiers, top, depth + 1)
+          }
+        case qualified: IQualifierType =>
+          val restrict = qualified match {
+            case cQualifier: ICQualifierType => cQualifier.isRestrict
+            case _                           => false
+          }
+          val added = if (top) NoQualifiers else Qualifiers(qualified.isConst, qualified.isVolatile, restrict)
+          renderedSignatureType(qualified.getType, declarator, qualifiers.and(added), top, depth + 1)
+        case pointer: ICPPPointerToMemberType =>
+          below(pointer.getMemberOfClass, "").flatMap { owner =>
+            val own_ = own(Qualifiers(pointer.isConst, pointer.isVolatile, pointer.isRestrict))
+            below(pointer.getType, around(pointer.getType, joinedTypeParts(s"$owner.*" +: own_.words :+ declarator)))
+          }
+        case pointer: IPointerType =>
+          val own_ = own(Qualifiers(pointer.isConst, pointer.isVolatile, pointer.isRestrict))
+          below(pointer.getType, around(pointer.getType, joinedTypeParts("*" +: own_.words :+ declarator)))
+        case reference: ICPPReferenceType =>
+          val operator = if (reference.isRValueReference) "&&" else "&"
+          below(reference.getType, around(reference.getType, s"$operator$declarator"))
+        case array: IArrayType =>
+          // qualifiers of an array type are those of its elements
+          arraySize(array).flatMap(size => below(array.getType, s"$declarator[$size]", qualifiers))
+        case function: IFunctionType =>
+          val parameters = function.getParameterTypes.toSeq.map { parameter =>
+            renderedSignatureType(parameter, "", NoQualifiers, top = true, depth + 1)
+          }
+          Option
+            .when(parameters.forall(_.isDefined)) {
+              val varargs = if (!function.takesVarArgs) "" else if (parameters.isEmpty) "..." else ",..."
+              s"$declarator(${parameters.flatten.mkString(",")}$varargs)${functionTypeQualifiers(function)}"
+            }
+            .flatMap(below(function.getReturnType, _))
+        case pack: ICPPParameterPackType =>
+          renderedSignatureType(pack.getType, declarator, qualifiers, top, depth + 1).map(_ + "...")
+        case basic: IBasicType =>
+          BasicTypeNames
+            .forBasicType(basic)
+            .orElse(safeCdtCall(ASTTypeUtil.getType(basic, false)).map(compactTypeText).filter(isNameText))
+            .map(leaf)
+        case parameter: ICPPTemplateParameter => templateParameterName(parameter).map(leaf)
+        case binding: IBinding                => typeBindingName(binding, depth).map(leaf)
+        case _                                => None
+      }
+  }
+
+  private val VectorAttributes = Set("vector_size", "__vector_size__")
+
+  /** The size a GCC vector typedef gives its type (`typedef long long v2di __attribute__((vector_size(16)))`), as the
+    * declaration writes it.
+    */
+  private def vectorSize(typedef: ITypedef): Option[String] = {
+    val nodes = typedef match {
+      case internal: ICPPInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case internal: ICInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case _ => Seq.empty
+    }
+    nodes.iterator
+      .flatMap { node =>
+        val declarator = Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(4).collectFirst {
+          case declarator: IASTDeclarator => declarator
+        }
+        val specifier = declarator.map(_.getParent).collect { case declaration: IASTSimpleDeclaration =>
+          declaration.getDeclSpecifier
+        }
+        (declarator.toSeq ++ specifier.toSeq).iterator
+          .collect { case owner: IASTAttributeOwner => owner }
+          .flatMap(owner => safeCdtCall(owner.getAttributeSpecifiers.toSeq).getOrElse(Seq.empty))
+          .collect { case list: IASTAttributeList => list }
+          .flatMap(_.getAttributes)
+          .find(attribute => VectorAttributes.contains(String.valueOf(attribute.getName)))
+          .flatMap(attribute => Option(attribute.getArgumentClause))
+          .map(argument => compactTypeText(tokenText(argument)))
+          .filter(_.nonEmpty)
+      }
+      .nextOption()
+  }
+
+  private def tokenText(token: IASTToken): String = token match {
+    case list: IASTTokenList => list.getTokens.map(tokenText).mkString(" ")
+    case single              => String.valueOf(single.getTokenCharImage)
+  }
+
+  @scala.annotation.tailrec
+  private def isFunctionOrArray(tpe: IType): Boolean = tpe match {
+    case typedef: ITypedef if !namesAnonymousType(typedef) => isFunctionOrArray(typedef.getType)
+    case qualified: IQualifierType                         => isFunctionOrArray(qualified.getType)
+    case _: IFunctionType | _: IArrayType                  => true
+    case _                                                 => false
+  }
+
+  private def functionTypeQualifiers(function: IFunctionType): String = function match {
+    case cpp: ICPPFunctionType =>
+      val noexcept = Option(cpp.getNoexceptSpecifier).exists { specifier =>
+        // `noexcept(false)` is no specification
+        safeCdtCall(specifier.getValue.numberValue).forall(_.longValue != 0)
+      }
+      val reference = if (!cpp.hasRefQualifier) None else Some(if (cpp.isRValueReference) "&&" else "&")
+      joinedTypeParts(
+        Seq(
+          Option.when(cpp.isConst)("const"),
+          Option.when(cpp.isVolatile)("volatile"),
+          reference
+        ).flatten :+ (if (noexcept) "noexcept" else "")
+      )
+    case _ => ""
+  }
+
+  private def arraySize(array: IArrayType): Option[String] = {
+    Option(array.getSize) match {
+      case None       => Some("")
+      case Some(size) => safeCdtCall(size.numberValue).map(_.toString)
+    }
+  }
+
+  /** The name of a class, enum or typedef binding as a signature writes it: qualified by its namespaces and classes,
+    * and, for a specialization of a class template, with its template arguments. `None` for an anonymous type.
+    */
+  private def typeBindingName(binding: IBinding, depth: Int): Option[String] = {
+    val ownName = binding match {
+      case instance: ICPPTemplateInstance =>
+        templateArgumentsName(instanceArguments(instance), depth, templateParameters(instance)).map(
+          instance.getName + _
+        )
+      case partial: ICPPClassTemplatePartialSpecialization =>
+        templateArgumentsName(
+          partial.getTemplateArguments,
+          depth,
+          safeCdtCall(partial.getPrimaryClassTemplate.getTemplateParameters).getOrElse(Array.empty)
+        ).map(partial.getName + _)
+      case named => Option(named.getName)
+    }
+    ownName.filter(_.nonEmpty).flatMap { name =>
+      safeCdtCall(binding.getOwner) match {
+        case Some(owner: IType) =>
+          renderedSignatureType(owner, "", NoQualifiers, top = false, depth + 1).map(ownerName => s"$ownerName.$name")
+        case _ =>
+          val namespaces = binding match {
+            case cpp: ICPPBinding => safeCdtCall(cpp.getQualifiedName.toSeq.init).getOrElse(Seq.empty)
+            case _                => Seq.empty
+          }
+          Some((namespaces.filter(_.nonEmpty) :+ name).mkString("."))
+      }
+    }
+  }
+
+  private def templateParameters(instance: ICPPTemplateInstance): Array[ICPPTemplateParameter] =
+    safeCdtCall(instance.getSpecializedBinding)
+      .collect { case template: ICPPTemplateDefinition => template.getTemplateParameters }
+      .getOrElse(Array.empty)
+
+  /** An instance's template arguments as a declaration writes them: the trailing arguments equal to their parameters'
+    * defaults are left out, as GCC and Clang write them (`std.map<int,int>`, `std.__cxx11.basic_string<char>`). CDT
+    * fills in every default, so a name that writes them grows with each level of nesting (`map<int, int>` writes `int`
+    * four times, and the count more than doubles with each level of nesting). The instance stays the same: a default
+    * depends only on the arguments before it.
+    */
+  private def instanceArguments(instance: ICPPTemplateInstance): Array[ICPPTemplateArgument] = {
+    val arguments                      = instance.getTemplateArguments
+    val parameters                     = templateParameters(instance)
+    lazy val context                   = safeCdtCall(new InstantiationContext(instance.getTemplateParameterMap))
+    def isDefault(index: Int): Boolean = parameters.lift(index).exists { parameter =>
+      !parameter.isParameterPack && safeCdtCall(parameter.getDefaultValue).exists { default =>
+        context.exists { instantiation =>
+          safeCdtCall(CPPTemplates.instantiateArguments(Array(default), instantiation, false))
+            .flatMap(_.headOption)
+            .exists(_.isSameValue(arguments(index)))
+        }
+      }
+    }
+    val kept = Iterator.iterate(arguments.length)(_ - 1).takeWhile(_ > 0).find(count => !isDefault(count - 1))
+    arguments.take(kept.getOrElse(0))
+  }
+
+  /** A template parameter as a signature writes it. A function template's own parameters are written by their position,
+    * `@T0`, `@T1`: [temp.over.link] makes two declarations of a function template one function where they differ only
+    * in their parameters' names (`template <typename T> int tw(T)` and `template <typename U> int tw(U)` in two files),
+    * so a name that writes them would give it one name per declaration. The `@`, which no C or C++ name can hold, keeps
+    * them apart from a class template's parameter or a type that is named `T0`. A class template's parameters keep
+    * their names, which its definition gives all of its members.
+    */
+  private def templateParameterName(parameter: ICPPTemplateParameter): Option[String] =
+    safeCdtCall(parameter.getOwner) match {
+      case Some(_: ICPPFunctionTemplate) => Some(s"@T${parameter.getParameterPosition}")
+      case _                             => Option(parameter.getName).filter(_.nonEmpty)
+    }
+
+  /** A non-type template argument whose value is a number, as a name of the instance writes it: the number where the
+    * parameter's type is fixed (`Fixed<1>`), else the number with its type, `(T)N` (`Val<(int)0>`, `Val<(bool)0>`,
+    * `Val<(E)0>` with an enumeration by its full name, `Val<(int*)0>`), as values of different types are different
+    * arguments of a parameter declared `auto` or of a dependent type. `None` for a value that is not a number.
+    */
+  protected def templateValueArgument(
+    argument: ICPPTemplateArgument,
+    parameter: Option[ICPPTemplateParameter]
+  ): Option[String] =
+    safeCdtCall(argument.getNonTypeValue.numberValue).flatMap { value =>
+      if (hasFixedValueType(parameter)) Some(value.toString)
+      else {
+        safeCdtCall(SemanticUtil.getNestedType(argument.getTypeOfNonTypeValue, SemanticUtil.TDEF | SemanticUtil.CVTYPE))
+          .flatMap(tpe => safeCdtCall(renderedSignatureType(tpe, "", NoQualifiers, top = true, depth = 0)).flatten)
+          .map(tpe => s"($tpe)$value")
+      }
+    }
+
+  /** Whether a non-type template parameter's type is fixed: not `auto` (which CDT gives the type of its dependent
+    * expression) and not dependent on another template parameter. A parameter that is not known counts as fixed.
+    */
+  protected def hasFixedValueType(parameter: Option[ICPPTemplateParameter]): Boolean =
+    parameter.forall {
+      case nonType: ICPPTemplateNonTypeParameter =>
+        safeCdtCall(nonType.getType).exists {
+          case _: CPPPlaceholderType | _: TypeOfDependentExpression => false
+          case tpe => !safeCdtCall(CPPTemplates.isDependentType(tpe)).getOrElse(true)
+        }
+      case _ => true
+    }
+
+  /** `templateValueArgument` of the argument at `index` of an instance of a template of `parameters`. The values after
+    * the last parameter are values of a pack (`template <auto... Vs>`), which share its parameter.
+    */
+  protected def templateValueArgument(
+    argument: ICPPTemplateArgument,
+    parameters: Array[ICPPTemplateParameter],
+    index: Int
+  ): Option[String] =
+    templateValueArgument(argument, parameters.lift(index).orElse(parameters.lastOption.filter(_.isParameterPack)))
+
+  private def templateArgumentsName(
+    arguments: Array[ICPPTemplateArgument],
+    depth: Int,
+    parameters: Array[ICPPTemplateParameter] = Array.empty
+  ): Option[String] = {
+    val parts = arguments.toSeq.zipWithIndex.map { case (argument, index) =>
+      if (argument.isTypeValue) {
+        renderedSignatureType(argument.getTypeValue, "", NoQualifiers, top = false, depth + 1)
+      } else {
+        templateValueArgument(argument, parameters, index)
+          // a template's own non-type parameter, as `templateParameterName` writes it (`Data<N>`)
+          .orElse(
+            safeCdtCall(argument.getNonTypeEvaluation)
+              .collect { case evaluation: EvalBinding =>
+                evaluation.getBinding
+              }
+              .collect { case parameter: ICPPTemplateNonTypeParameter => parameter }
+              .flatMap(templateParameterName)
+          )
+          .orElse(safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
+          .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))
+      }
+    }
+    Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))
+  }
+
+  /** Joins the parts of a type name, with a space only between two words (`const S*`, `unsigned long`, `const @T0`). */
+  private def joinedTypeParts(parts: Seq[String]): String = {
+    def isWordChar(char: Char): Boolean = char.isLetterOrDigit || char == '_' || char == '@'
+    parts.filter(_.nonEmpty).foldLeft("") { (joined, part) =>
+      if (joined.nonEmpty && isWordChar(joined.last) && isWordChar(part.head)) s"$joined $part" else joined + part
+    }
+  }
+
+  /** CDT's text for a type or value, with whitespace only between words and `.` as the qualifier separator. */
+  private def compactTypeText(text: String): String =
+    joinedTypeParts(StringUtils.normalizeSpace(text).split(' ').toSeq).replace("::", ".")
+
+  private def isNameText(text: String): Boolean =
+    text.nonEmpty && !text.exists(char => "?#{}".contains(char))
+
+  /** Whether a typedef names an anonymous struct, union or enum, whose only name it is. */
+  private def namesAnonymousType(typedef: ITypedef): Boolean = {
+    @scala.annotation.tailrec
+    def named(part: IType, depth: Int): IType = part match {
+      case inner: ITypedef if depth < 16           => named(inner.getType, depth + 1)
+      case qualified: IQualifierType if depth < 16 => named(qualified.getType, depth + 1)
+      case other                                   => other
+    }
+    safeCdtCall(named(typedef.getType, 0)).exists {
+      case _: ISemanticProblem       => false
+      case composite: ICompositeType => Option(composite.getName).forall(_.isEmpty)
+      case enumeration: IEnumeration => Option(enumeration.getName).forall(_.isEmpty)
+      case _                         => false
+    }
+  }
+
+  /** A typedef or alias declared as the type of a `sizeof`, `alignof` or pointer difference expression, as libc++
+    * declares `size_t` and `ptrdiff_t` (`using size_t = decltype(sizeof(int));`), with its declaration specifier and
+    * the type this parse gives that expression. CDT types these expressions as a `size_t` or `ptrdiff_t` declared
+    * before them, and else as `unsigned long` and `long` whatever the target; such a typedef names the type as
+    * `__SIZE_TYPE__` or `__PTRDIFF_TYPE__` defines it, as GCC's and Clang's headers declare `size_t` and `ptrdiff_t`.
+    */
+  private object OperatorTypedef {
+    def unapply(typedef: ITypedef): Option[(IASTSimpleDeclSpecifier, String)] =
+      operatorSpecifier(typedef)
+        .filter { case (specifier, _) => isCAlignof(specifier.getDeclTypeExpression) || !namesTypedef(typedef) }
+        .flatMap { case (specifier, macroName) => predefinedTypeNames.get(macroName).map(specifier -> _) }
+
+    // a `size_t` or `ptrdiff_t` CDT finds declared is named as declared
+    private def namesTypedef(typedef: ITypedef): Boolean =
+      safeCdtCall(SemanticUtil.getNestedType(typedef.getType, SemanticUtil.CVTYPE)).exists {
+        case _: ITypedef => true
+        case _           => false
+      }
+
+    // CDT types C's `_Alignof` and `__alignof__` as their operand, which can be a typedef of any type
+    @scala.annotation.tailrec
+    private def isCAlignof(expression: IASTExpression): Boolean = expression match {
+      case unary: IASTUnaryExpression if unary.getOperator == IASTUnaryExpression.op_bracketedPrimary =>
+        isCAlignof(unary.getOperand)
+      case _: ICPPASTExpression         => false
+      case unary: IASTUnaryExpression   => unary.getOperator == IASTUnaryExpression.op_alignOf
+      case typeId: IASTTypeIdExpression => typeId.getOperator == IASTTypeIdExpression.op_alignof
+      case _                            => false
+    }
+  }
+
+  private val IntegerTypeKeywords = Set("unsigned", "signed", "short", "long", "int", "char")
+
+  /** `__SIZE_TYPE__` and `__PTRDIFF_TYPE__` as this parse defines them: by the configuration, else as c2cpg predefines
+    * them. A macro whose value is not a basic integer type is left out.
+    */
+  private lazy val predefinedTypeNames: Map[String, String] =
+    safeCdtCall(cdtAst.getBuiltinMacroDefinitions.toSeq ++ cdtAst.getMacroDefinitions.toSeq)
+      .getOrElse(Seq.empty)
+      .map(definition => definition.getName.toString -> StringUtils.normalizeSpace(definition.getExpansion))
+      .filter { case (name, expansion) =>
+        (name == "__SIZE_TYPE__" || name == "__PTRDIFF_TYPE__") &&
+        expansion.nonEmpty && expansion.split(' ').forall(IntegerTypeKeywords.contains)
+      }
+      .map { case (name, expansion) => name -> BasicTypeNames.canonicalName(expansion) }
+      .toMap
+
+  /** The declaration specifier of a typedef or alias that names the type of a `sizeof`, `alignof` or pointer difference
+    * expression, through `decltype` or `typeof`, with no declarator of its own, and the macro that defines that type.
+    */
+  private def operatorSpecifier(typedef: ITypedef): Option[(IASTSimpleDeclSpecifier, String)] = {
+    val names = typedef match {
+      case internal: ICPPInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case internal: ICInternalBinding =>
+        Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      case _ => Seq.empty
+    }
+    def isPlain(declarator: IASTDeclarator): Boolean =
+      declarator != null && declarator.getPointerOperators.isEmpty && declarator.getNestedDeclarator == null &&
+        !declarator.isInstanceOf[IASTArrayDeclarator] && !declarator.isInstanceOf[IASTFunctionDeclarator]
+    // CDT leaves empty slots in the declarations of a binding declared more than once
+    names.iterator
+      .filter(_ != null)
+      .flatMap(name => Option(name.getParent))
+      .flatMap {
+        case declarator: IASTDeclarator if isPlain(declarator) =>
+          declarator.getParent match {
+            case declaration: IASTSimpleDeclaration => Option(declaration.getDeclSpecifier)
+            case _                                  => None
+          }
+        case alias: ICPPASTAliasDeclaration =>
+          Option(alias.getMappingTypeId).filter(typeId => isPlain(typeId.getAbstractDeclarator)).map(_.getDeclSpecifier)
+        case _ => None
+      }
+      .collectFirst { case specifier: IASTSimpleDeclSpecifier => specifier }
+      .flatMap(specifier => operatorTypeMacro(specifier.getDeclTypeExpression).map(specifier -> _))
+  }
+
+  /** The macro that defines the type of a `sizeof` or `alignof` expression, `__SIZE_TYPE__`, or of a pointer
+    * difference, `__PTRDIFF_TYPE__`; `None` for any other expression.
+    */
+  @scala.annotation.tailrec
+  private def operatorTypeMacro(expression: IASTExpression): Option[String] = expression match {
+    case unary: IASTUnaryExpression if unary.getOperator == IASTUnaryExpression.op_bracketedPrimary =>
+      operatorTypeMacro(unary.getOperand)
+    case unary: IASTUnaryExpression =>
+      Option.when(
+        Set(IASTUnaryExpression.op_sizeof, IASTUnaryExpression.op_sizeofParameterPack, IASTUnaryExpression.op_alignOf)
+          .contains(unary.getOperator)
+      )("__SIZE_TYPE__")
+    case typeId: IASTTypeIdExpression =>
+      Option.when(
+        Set(
+          IASTTypeIdExpression.op_sizeof,
+          IASTTypeIdExpression.op_sizeofParameterPack,
+          IASTTypeIdExpression.op_alignof
+        )
+          .contains(typeId.getOperator)
+      )("__SIZE_TYPE__")
+    case binary: IASTBinaryExpression if binary.getOperator == IASTBinaryExpression.op_minus =>
+      Option.when(isPointer(binary.getOperand1) && isPointer(binary.getOperand2))("__PTRDIFF_TYPE__")
+    case _ => None
+  }
+
+  private def isPointer(expression: IASTExpression): Boolean =
+    safeCdtCall(
+      SemanticUtil
+        .getNestedType(expression.getExpressionType, SemanticUtil.TDEF | SemanticUtil.CVTYPE | SemanticUtil.REF)
+    ).exists(tpe => tpe.isInstanceOf[IPointerType] || tpe.isInstanceOf[IArrayType])
+
+  /** Whether a type names a typedef that `OperatorTypedef` writes as this parse's type, below pointers, references,
+    * arrays and qualifiers.
+    */
+  private def namesOperatorTypedef(tpe: IType, depth: Int = 0): Boolean = tpe match {
+    case OperatorTypedef(_, _)        => true
+    case _ if depth > 32              => false
+    case typedef: ITypedef            => namesOperatorTypedef(typedef.getType, depth + 1)
+    case qualified: IQualifierType    => namesOperatorTypedef(qualified.getType, depth + 1)
+    case pointer: IPointerType        => namesOperatorTypedef(pointer.getType, depth + 1)
+    case reference: ICPPReferenceType => namesOperatorTypedef(reference.getType, depth + 1)
+    case array: IArrayType            => namesOperatorTypedef(array.getType, depth + 1)
+    case _                            => false
+  }
+
+  /** The parameter types a C++ function declaration gives its parameters itself, where they or the types of the
+    * function's binding name a typedef that `OperatorTypedef` writes as this parse's type; `None` for the other
+    * parameters. CDT gives one binding to declarations whose types it holds equal, so `void grow(size_t);` and
+    * `void grow(unsigned long) {}` share one where `size_t` is `decltype(sizeof(int))`, though they are two functions
+    * where `__SIZE_TYPE__` is not `unsigned long`.
+    */
+  protected def operatorTypedefParameterTypes(
+    declarator: IASTFunctionDeclarator,
+    bound: Option[IFunctionType],
+    count: Int
+  ): Seq[Option[String]] = {
+    val own = declarator match {
+      case cpp: ICPPASTFunctionDeclarator =>
+        safeCdtCall(CPPVisitor.createType(cpp)).collect { case function: IFunctionType =>
+          function.getParameterTypes.toSeq
+        }
+      case _ => None
+    }
+    val boundTypes = bound.flatMap(function => safeCdtCall(function.getParameterTypes.toSeq)).getOrElse(Seq.empty)
+    own
+      .filter(_.size == count)
+      .toSeq
+      .flatMap(_.zipWithIndex.map { case (tpe, index) =>
+        val namesOne =
+          safeCdtCall(namesOperatorTypedef(tpe) || boundTypes.lift(index).exists(namesOperatorTypedef(_)))
+        Option
+          .when(namesOne.contains(true))(tpe)
+          .flatMap(signatureTypeName)
+      })
   }
 
   protected def typeFullNameInfo(typeLike: TypeLike): TypeFullNameInfo = {

@@ -159,7 +159,7 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
         "f3:void(T)",
         "f6:void(T)",
         "foo:void()",
-        "requires:requires(T)"
+        "requires:requires(@T0)"
       )
       pendingUntilFixed {
         cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List(
@@ -475,8 +475,8 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
           |    return [&...args = std::forward<Args>(args)] {};
           |}
           |""".stripMargin)
-      cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List("f1:ANY(Args&&)", "f2:ANY(Args&&)")
-      cpg.method.nameNot("<global>").signature.sorted.l shouldBe List("ANY(Args&&)", "ANY(Args&&)")
+      cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List("f1:ANY(@T0&&...)", "f2:ANY(@T0&&...)")
+      cpg.method.nameNot("<global>").signature.sorted.l shouldBe List("ANY(@T0&&...)", "ANY(@T0&&...)")
       pendingUntilFixed {
         // the actual return value (i.e., the lambda defined at the return) can not be parsed by CDT
         cpg.method.nameExact("f1").ast.isReturn.astChildren.isMethodRef.code.l shouldBe List(
@@ -510,7 +510,7 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
           |  constinit const char *c = f(true);
           |}
           |""".stripMargin)
-      cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List("f:char*(bool)", "foo:void()")
+      cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List("f:const char*(bool)", "foo:void()")
       val List(cLocal) = cpg.method.nameExact("foo").local.l
       cLocal.typeFullName shouldBe "char*"
       cLocal.code shouldBe "const char *c" // constinit keyword is not parsed by CDT
