@@ -65,7 +65,7 @@ class DdgGenerator private[reachingdef] (semantics: Semantics, graphHasModules: 
 
   /** As [[addReachingDefEdges]], from the `in` sets of the solution alone, read through the views of
     * [[CompactReachingDefSets.solveIn]] when [[DataFlowSolver]] solved it with [[CompactReachingDefSets]], and from
-    * `transfer`, the transfer function whose `gen` and lone identifiers it reads.
+    * `transfer`, the transfer function whose definitions and lone identifiers it reads.
     */
   private[reachingdef] def addReachingDefEdges(
     dstGraph: DiffGraphBuilder,
@@ -77,8 +77,8 @@ class DdgGenerator private[reachingdef] (semantics: Semantics, graphHasModules: 
     implicit val implicitDst: DiffGraphBuilder  = dstGraph
     implicit val validator: CachedEdgeValidator = new CachedEdgeValidator
 
-    val numberToNode = problem.flowGraph.asInstanceOf[ReachingDefFlowGraph].numberToNode
-    val gen          = transfer.asInstanceOf[ReachingDefTransferFunction].gen
+    val numberToNode        = problem.flowGraph.asInstanceOf[ReachingDefFlowGraph].numberToNode
+    val reachingDefTransfer = transfer.asInstanceOf[ReachingDefTransferFunction]
 
     val allNodes      = in.keys.toList
     val usageAnalyzer = new UsageAnalyzer(problem, in)
@@ -136,7 +136,7 @@ class DdgGenerator private[reachingdef] (semantics: Semantics, graphHasModules: 
       // taint corresponding output arguments
       // and the return value. We filter invalid
       // edges at query time (according to the given semantic).
-      val defs    = gen(call).iterator.map(numberToNode).toArray
+      val defs    = reachingDefTransfer.edgeTargetsOf(call).iterator.map(numberToNode).toArray
       val targets = Option.when(defs.length > minDefinitionsToIndex)(validator.edgeTargets(defs))
       usageAnalyzer.uses(call).foreach { use =>
         if (isDdgNode(use)) {
