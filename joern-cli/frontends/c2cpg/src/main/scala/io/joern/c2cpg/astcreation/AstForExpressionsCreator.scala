@@ -26,7 +26,7 @@ import scala.util.Try
 
 trait AstForExpressionsCreator { this: AstCreator =>
 
-  import FullNameProvider.{constSuffix, replaceOperator, stripTemplateTags}
+  import FullNameProvider.{qualifierSuffix, replaceOperator, stripTemplateTags}
 
   private val OperatorMap: Map[Int, String] = Map(
     IASTBinaryExpression.op_multiply         -> Operators.multiplication,
@@ -258,7 +258,7 @@ trait AstForExpressionsCreator { this: AstCreator =>
             val name      = replaceOperator(StringUtils.normalizeSpace(idExpr.getName.getLastName.toString))
             val signature = if (function.isExternC) { "" }
             else {
-              function match {
+              val parameters = function match {
                 case functionInstance: ICPPFunctionInstance =>
                   functionInstanceToSignature(functionInstance, functionType)
                 case member if templateMember(member).isDefined =>
@@ -269,6 +269,8 @@ trait AstForExpressionsCreator { this: AstCreator =>
                   )
                 case _ => functionTypeToSignature(functionType)
               }
+              // a member function called without an object expression has the qualifiers of its METHOD's signature
+              s"$parameters${qualifierSuffix(functionType)}"
             }
             val fullName = if (function.isExternC) {
               StringUtils.normalizeSpace(name)
@@ -295,14 +297,14 @@ trait AstForExpressionsCreator { this: AstCreator =>
 
             val method = fieldRefExpr.getFieldName.getBinding.asInstanceOf[ICPPMethod]
             // a member of a class template instance is called as the template's member
-            val target    = templateMember(method).getOrElse(method)
-            val constFlag = safeCdtCall(target.getType).map(constSuffix).getOrElse("")
+            val target     = templateMember(method).getOrElse(method)
+            val qualifiers = safeCdtCall(target.getType).map(qualifierSuffix).getOrElse("")
             // TODO This wont do if the name is a reference.
             val name =
               stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.toString)))
             val targetType = if (target eq method) functionType else safeCdtCall(target.getType).getOrElse(functionType)
-            val signature  = s"${functionTypeToSignature(targetType)}$constFlag"
-            val classFullName = safeGetType(fieldRefExpr.getFieldOwnerType)
+            val signature  = s"${functionTypeToSignature(targetType)}$qualifiers"
+            val classFullName = safeGetType(stripCvQualifiers(fieldRefExpr.getFieldOwnerType))
             val fullName      = s"$classFullName.$name:$signature"
 
             val (dispatchType, receiver) =

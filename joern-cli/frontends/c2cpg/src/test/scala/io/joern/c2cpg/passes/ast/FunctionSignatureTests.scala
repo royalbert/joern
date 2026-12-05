@@ -565,6 +565,39 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Member functions that differ in their volatile or ref-qualifier, and a call without an object expression" should {
+    val cpg = code("""
+        |struct R {
+        |  int g() & { return 1; }
+        |  int g() && { return 2; }
+        |  int g() const & { return 3; }
+        |  int v() volatile { return 4; }
+        |  int v() { return 5; }
+        |  int v() const volatile { return 6; }
+        |};
+        |struct K { int get() const { return 1; } int twice() const { return get() + get(); } };
+        |void use(R& r, volatile R& vr) { r.g(); R().g(); r.v(); vr.v(); }
+        |""".stripMargin)
+
+    "be different methods, and each call links to its own, with the qualifiers of its method" in {
+      cpg.method.nameExact("g", "v").fullName.sorted.l shouldBe List(
+        "R.g:int()<&&>",
+        "R.g:int()<&>",
+        "R.g:int()<const><&>",
+        "R.v:int()",
+        "R.v:int()<const><volatile>",
+        "R.v:int()<volatile>"
+      )
+      cpg.call.nameExact("g", "v").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "r.g()"   -> List("R.g:int()<&>"),
+        "R().g()" -> List("R.g:int()<&&>"),
+        "r.v()"   -> List("R.v:int()"),
+        "vr.v()"  -> List("R.v:int()<volatile>")
+      )
+      cpg.call.nameExact("get").callee.fullName.l shouldBe List("K.get:int()<const>", "K.get:int()<const>")
+    }
+  }
+
   "A parameter of function type, and a call of an operator template" should {
     val cpg = code("""
         |void g2(void cb(int));

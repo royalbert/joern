@@ -30,7 +30,10 @@ object FullNameProvider {
     "<lambda>",
     "<param>",
     "<tmp>",
-    "<type>"
+    "<type>",
+    VolatileSuffix,
+    LValueReferenceSuffix,
+    RValueReferenceSuffix
   )
 
   /** Removes template type parameters from qualified names while preserving special tags.
@@ -143,6 +146,37 @@ object FullNameProvider {
     }
   }
 
+  private val VolatileSuffix        = "<volatile>"
+  private val LValueReferenceSuffix = "<&>"
+  private val RValueReferenceSuffix = "<&&>"
+
+  /** The suffix a method-like's cv- and ref-qualifiers give its signature: [dcl.fct] makes them part of a function's
+    * type, so `g() &` and `g() &&`, or `v() volatile` and `v()`, are different functions. `const` reads `<const>`
+    * ([[constSuffix]]), `volatile` `<volatile>`, `&` and `&&` `<&>` and `<&&>`.
+    */
+  private[c2cpg] def qualifierSuffix(func: IType | IASTNode): String = {
+    val (isVolatile, reference) = func match {
+      case tpe: ICPPFunctionType =>
+        (tpe.isVolatile, Option.when(tpe.hasRefQualifier)(tpe.isRValueReference))
+      case definition: ICPPASTFunctionDefinition => declaratorQualifiers(definition.getDeclarator)
+      case declarator: IASTDeclarator            => declaratorQualifiers(declarator)
+      case _                                     => (false, None)
+    }
+    val referenceSuffix = reference match {
+      case Some(true)  => RValueReferenceSuffix
+      case Some(false) => LValueReferenceSuffix
+      case None        => ""
+    }
+    s"${constSuffix(func)}${if (isVolatile) VolatileSuffix else ""}$referenceSuffix"
+  }
+
+  private def declaratorQualifiers(declarator: IASTDeclarator): (Boolean, Option[Boolean]) = declarator match {
+    case function: ICPPASTFunctionDeclarator =>
+      val reference = Option(function.getRefQualifier).map(_ == ICPPASTFunctionDeclarator.RefQualifier.RVALUE)
+      (function.isVolatile, reference)
+    case _ => (false, None)
+  }
+
   final case class MethodFullNameInfo(name: String, fullName: String, signature: String, returnType: String)
 
   final case class TypeFullNameInfo(name: String, fullName: String)
@@ -221,9 +255,9 @@ trait FullNameProvider { this: AstCreator =>
   }
 
   protected def signature(returnType: String, methodLike: MethodLike): String = {
-    val constFlag  = constSuffix(methodLike)
+    val qualifiers = qualifierSuffix(methodLike)
     val returnPart = signatureReturnType(methodLike).getOrElse(returnType)
-    StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$constFlag")
+    StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$qualifiers")
   }
 
   /** The binding of the function a method-like declares or defines; `None` for a lambda. */

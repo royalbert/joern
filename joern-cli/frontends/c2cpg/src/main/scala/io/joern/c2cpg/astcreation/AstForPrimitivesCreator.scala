@@ -26,7 +26,7 @@ import scala.annotation.tailrec
 
 trait AstForPrimitivesCreator { this: AstCreator =>
 
-  import FullNameProvider.{constSuffix, stripTemplateTags}
+  import FullNameProvider.{qualifierSuffix, stripTemplateTags}
 
   protected def astForComment(comment: IASTComment): Ast =
     Ast(commentNode(comment, code(comment), fileName(comment)))
@@ -308,7 +308,7 @@ trait AstForPrimitivesCreator { this: AstCreator =>
           ""
         } else {
           val fnType = function.getType
-          s"${functionTypeToSignature(fnType)}${constSuffix(fnType)}"
+          s"${functionTypeToSignature(fnType)}${qualifierSuffix(fnType)}"
         }
         val fullName = if (function.isExternC) {
           StringUtils.normalizeSpace(name)
