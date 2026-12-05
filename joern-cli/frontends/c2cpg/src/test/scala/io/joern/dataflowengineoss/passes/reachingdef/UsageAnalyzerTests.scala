@@ -80,6 +80,33 @@ class UsageAnalyzerTests extends DataFlowCodeToCpgSuite {
     }
   }
 
+  "A method with many definitions" should {
+    val statements = (0 until 200).map(i => s"  x = $i;\n  g(x);").mkString("\n")
+    val cpg        = code(s"""
+        |void f(void) {
+        |  int x;
+        |$statements
+        |}
+        |""".stripMargin)
+
+    "keep the definition each use uses in a set of its own size" in {
+      inside(cpg.method.nameExact("f").l) { case List(method) =>
+        val problem = ReachingDefProblem.create(method)
+        val views   = CompactReachingDefSets.solveIn(problem)
+        // With a `longListLength` of 1, the uses whose candidate lists cost more to read than `in(node)` holds are
+        // filtered from all of `in(node)`.
+        Seq(UsageAnalyzer.defaultLongListLength, 1).foreach { longListLength =>
+          val analyzer = new UsageAnalyzer(problem, views, longListLength)
+          method.call.nameExact("g").foreach { call =>
+            val used = analyzer.usedIncomingDefs(call)(call.argument.head)
+            used.toList.map(analyzer.numberToNode(_).code) shouldBe List("x")
+            used should not be a[scala.collection.mutable.BitSet]
+          }
+        }
+      }
+    }
+  }
+
   "A use of the same variable" should {
     val cpg = code("""
         |int f(int a, int *p) {
