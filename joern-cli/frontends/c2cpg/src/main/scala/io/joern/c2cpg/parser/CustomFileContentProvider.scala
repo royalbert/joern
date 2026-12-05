@@ -12,8 +12,11 @@ import org.eclipse.cdt.internal.core.parser.IMacroDictionary
 import org.eclipse.cdt.internal.core.parser.scanner.InternalFileContent
 import org.eclipse.cdt.internal.core.parser.scanner.InternalFileContentProvider
 
+import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Locale
 import scala.collection.mutable
+import scala.jdk.CollectionConverters.*
 
 class CustomFileContentProvider(
   headerFileFinder: HeaderFileFinder,
@@ -63,6 +66,36 @@ class CustomFileContentProvider(
   override def reportPragmaOnceSemantics(file: String, nomination: IFileNomination): Unit = {
     super.reportPragmaOnceSemantics(file, nomination)
     open.remove(file)
+  }
+
+  // the names each directory holds, as held and in lower case, read once per directory
+  private val held = mutable.HashMap.empty[Path, (Set[String], Set[String])]
+
+  // A place on the include path exists only if it is a file whose path is spelled as the file system holds it. A
+  // directory of the include's name (`qt5/QtWidgets` for `<QtWidgets>` with `qt5` on the path) is skipped and the
+  // search goes on, as gcc and clang do. So is a path with a name that its directory holds in another case only
+  // (`a/x.H` for `a/x.h`), which a file system that ignores case (macOS, Windows) would open, so that every host
+  // finds the same file.
+  override def getInclusionExists(path: String): Boolean =
+    super.getInclusionExists(path) && !new java.io.File(path).isDirectory && spelledAsHeld(Paths.get(path))
+
+  // A name that its directory does not list in any case (a Windows short name such as `RUNNER~1`) is resolved by the
+  // file system itself, and counts.
+  private def spelledAsHeld(path: Path): Boolean = {
+    val absolute    = path.toAbsolutePath
+    val names       = absolute.iterator().asScala.map(_.toString).toList
+    val directories = names.scanLeft(absolute.getRoot)(_.resolve(_))
+    names.zip(directories).forall { case (name, directory) =>
+      name == "." || name == ".." || {
+        val (exact, lower) = held.getOrElseUpdate(
+          directory, {
+            val listed = Option(directory.toFile.list()).fold(Set.empty[String])(_.toSet)
+            (listed, listed.map(_.toLowerCase(Locale.ROOT)))
+          }
+        )
+        exact.contains(name) || !lower.contains(name.toLowerCase(Locale.ROOT))
+      }
+    }
   }
 
   override def getContentForInclusion(path: String, macroDictionary: IMacroDictionary): InternalFileContent = {
