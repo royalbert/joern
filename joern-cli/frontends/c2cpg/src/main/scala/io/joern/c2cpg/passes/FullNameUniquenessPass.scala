@@ -1,8 +1,20 @@
 package io.joern.c2cpg.passes
 
 import io.joern.c2cpg.astcreation.Defines
-import io.shiftleft.codepropertygraph.generated.nodes.{Method, NamespaceBlock, NewType, TypeDecl}
-import io.shiftleft.codepropertygraph.generated.{Cpg, PropertyNames}
+import io.shiftleft.codepropertygraph.generated.nodes.{
+  Identifier,
+  Local,
+  Member,
+  Method,
+  MethodParameterIn,
+  MethodReturn,
+  NamespaceBlock,
+  NewType,
+  StoredNode,
+  TypeDecl,
+  TypeRef
+}
+import io.shiftleft.codepropertygraph.generated.{Cpg, Properties, PropertyNames}
 import io.shiftleft.passes.CpgPass
 import io.shiftleft.semanticcpg.language.*
 import io.shiftleft.semanticcpg.language.types.structure.NamespaceTraversal
@@ -27,18 +39,27 @@ import org.slf4j.LoggerFactory
   * Instead , this pass runs after all methods, type decls, and namespaces have been added to the CPG, identifies
   * duplicates, and appends unique suffixes to ensure each one can be uniquely identified. Calls to static methods
   * affected by this are also updated to reflect the new method fullName, and so are type decl aliases whose type decl
-  * is renamed (see `aliasTargets`).
+  * is renamed (see `aliasTargets`) and the types of a file's nodes that name a renamed type decl (see `typeUses`).
   *
   * @param aliasTargets
   *   for type decls with an alias, the places where the type decl that the alias names may be declared, in the order to
   *   try them, as the AST creation resolved the alias (`AstCreationPass.aliasTargets`)
+  * @param typeUses
+  *   for each file and each struct, union, enum or typedef name its nodes are typed with, where the declaration of that
+  *   name which the file sees is, as the AST creation resolved it through the file's includes
+  *   (`AstCreationPass.typeUses`)
+  * @param typeUsesAt
+  *   for a name that is both a struct, union or enum tag and an unrelated typedef, which of the two each declaration of
+  *   a file that is typed with the name means (`AstCreationPass.typeUsesAt`)
   */
 class FullNameUniquenessPass private[c2cpg] (
   cpg: Cpg,
-  aliasTargets: Map[FullNameUniquenessPass.TypeDeclPlace, List[FullNameUniquenessPass.AliasTarget]]
+  aliasTargets: Map[FullNameUniquenessPass.TypeDeclPlace, List[FullNameUniquenessPass.AliasTarget]],
+  typeUses: Map[FullNameUniquenessPass.TypeUse, FullNameUniquenessPass.TypePlace],
+  typeUsesAt: Map[FullNameUniquenessPass.TypeUseAt, FullNameUniquenessPass.TypePlace]
 ) extends CpgPass(cpg) {
 
-  def this(cpg: Cpg) = this(cpg, Map.empty)
+  def this(cpg: Cpg) = this(cpg, Map.empty, Map.empty, Map.empty)
 
   import FullNameUniquenessPass.*
 
@@ -135,34 +156,166 @@ class FullNameUniquenessPass private[c2cpg] (
     * that holds one: the struct or typedef of the same declaration, the typedef or alias that the alias names, or the
     * definition that the alias's file sees, in that file or in a file it includes, or else the declaration of the type
     * that the file sees (`struct S;`). If that type decl is renamed, the alias follows its new fullName, keeping those
-    * parts (`S<duplicate>0[2]` for `S[2]`). Each new fullName an alias names gets a TYPE node, so that the alias can be
-    * linked.
+    * parts (`S<duplicate>0[2]` for `S[2]`); so does the alias of a C struct, union or enum declared in a function body,
+    * which is named after the function (`f.Local`). Each new fullName an alias names gets a TYPE node, so that the
+    * alias can be linked.
     */
   private def handleTypeDecls(dstGraph: DiffGraphBuilder): Unit = {
-    val typeDecls      = cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName).l
-    val renamed        = handleDuplicateFullNames(typeDecls.iterator, PropertyNames.FullName, dstGraph)
-    val byPlace        = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.lineNumber, typeDecl.fullName))
+    val typeDecls           = cpg.typeDecl.nameNot(NamespaceTraversal.globalNamespaceName).l
+    val renamed             = handleDuplicateFullNames(typeDecls.iterator, PropertyNames.FullName, dstGraph)
+    val byPlace             = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.lineNumber, typeDecl.fullName))
+    lazy val byPlaceAndName =
+      typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.lineNumber, typeDecl.name))
     val renamedAliases = typeDecls.flatMap { typeDecl =>
       val place = TypeDeclPlace(typeDecl.filename, typeDecl.lineNumber, typeDecl.columnNumber, typeDecl.fullName)
       for {
         alias <- typeDecl.aliasTypeFullName
         name = baseTypeName(alias)
-        targets <- aliasTargets.get(place)
-        aliased <- targets.iterator.flatMap(typeDeclAt(byPlace, _, name, typeDecl)).nextOption()
-        newName <- renamed.get(aliased)
+        targets            <- aliasTargets.get(place)
+        (aliased, newName) <- targets.iterator
+          .flatMap(typeDeclAt(byPlace, _, name, typeDecl))
+          .nextOption()
+          .map(aliased => (aliased, renamed.get(aliased)))
+          // A C struct, union or enum declared in a function body is named after the function (`f.Local`), while CDT
+          // spells the type the alias names `Local`: the alias is found at its target by that name.
+          .orElse(
+            targets.iterator
+              .flatMap(typeDeclAt(byPlaceAndName, _, name, typeDecl))
+              .nextOption()
+              .map(aliased => (aliased, renamed.get(aliased).orElse(Option(aliased.fullName).filter(_ != name))))
+          )
+          .flatMap { case (aliased, newName) => newName.map((aliased, _)) }
       } yield (typeDecl, newName + alias.drop(name.length), aliased.name + alias.drop(name.length))
     }
     renamedAliases.foreach { case (typeDecl, newAlias, _) =>
       dstGraph.setNodeProperty(typeDecl, PropertyNames.AliasTypeFullName, newAlias)
     }
-    val existingTypes = cpg.typ.fullName.toSet
-    renamedAliases
-      .map { case (_, newAlias, name) => (newAlias, name) }
-      .distinct
-      .filterNot { case (newAlias, _) => existingTypes.contains(newAlias) }
-      .sortBy { case (newAlias, _) => newAlias }
-      .foreach { case (newAlias, name) =>
-        dstGraph.addNode(NewType().name(name).fullName(newAlias).typeDeclFullName(newAlias))
+    val retypedUses   = renamedTypeUses(renamed, typeDecls, byPlace, dstGraph)
+    val existingTypes = cpg.typ.l.map(typ => typ.fullName -> typ.name).toMap
+    val newTypes      = renamedAliases.map { case (_, newAlias, name) => (newAlias, name) } ++
+      retypedUses.map { case (_, typeFullName, newTypeFullName) =>
+        (newTypeFullName, existingTypes.getOrElse(typeFullName, newTypeFullName))
+      }
+    newTypes
+      .distinctBy { case (fullName, _) => fullName }
+      .filterNot { case (fullName, _) => existingTypes.contains(fullName) }
+      .sortBy { case (fullName, _) => fullName }
+      .foreach { case (fullName, name) =>
+        dstGraph.addNode(NewType().name(name).fullName(fullName).typeDeclFullName(fullName))
+      }
+  }
+
+  /** Types each node whose type names a renamed type decl with that type decl's new fullName, where the declaration of
+    * the name that the node's file sees (`typeUses`) is the renamed one.
+    *
+    * With `typedef int Value;` in a.c and `typedef int *Value;` in b.c, b.c's typedef becomes `Value<duplicate>0`,
+    * while b.c's parameters, locals, members and expressions of that type would still be typed `Value`, which is a.c's
+    * typedef. Each such node, and each type derived from the name such as `Value*`, is retyped with the new fullName. A
+    * node whose file sees no declaration of the name, or one the AST creation could not place, keeps its type.
+    *
+    * A name that is both a tag and an unrelated typedef, or that a function body declares a type of, has no one place
+    * per file. Its parameters, locals, members and function returns are placed by their own declaration (`typeUsesAt`),
+    * and an identifier by the local or parameter it refers to; its other uses keep their type, or, for a name declared
+    * in a function body, take the declaration outside the body that the file sees. A use placed so is typed with the
+    * fullName of its declaration also where that is not the name the use is spelled with: a C struct declared in a
+    * function body is named after the function (`f.Local`), while CDT spells its type `Local`. The type ref of an
+    * unnamed enum, the base of an access to one of its enumerators, is typed with the unnamed enum of its file.
+    *
+    * @return
+    *   each retyped node with its old and its new type
+    */
+  private def renamedTypeUses(
+    renamed: Map[TypeDecl, String],
+    typeDecls: List[TypeDecl],
+    byPlace: Map[(String, Option[Int], String), List[TypeDecl]],
+    dstGraph: DiffGraphBuilder
+  ): List[(StoredNode, String, String)] = {
+    val renamedNames = renamed.keys.map(_.fullName).toSet
+    val noUses       = typeUses.isEmpty && typeUsesAt.isEmpty && !renamedNames.exists(isUnnamedEnumName)
+    if ((renamedNames.isEmpty && typeUsesAt.isEmpty) || noUses) return Nil
+    val placedPerDeclaration      = typeUsesAt.keys.map(use => (use.filename, use.typeName)).toSet
+    val namesPlacedPerDeclaration = placedPerDeclaration.map { case (_, name) => name }
+    lazy val byPlaceAndName       =
+      typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.lineNumber, typeDecl.name))
+    def placedByFile(node: StoredNode, file: String, name: String) = for {
+      place    <- typeUses.get(TypeUse(file, name))
+      typeDecl <- declarationAt(byPlace.getOrElse((place.filename, Option(place.line), name), Nil), place)
+      newName  <- renamed.get(typeDecl)
+    } yield newName
+    lazy val byFileAndFullName = typeDecls.groupBy(typeDecl => (typeDecl.filename, typeDecl.fullName))
+    def newNameOf(node: StoredNode, file: String, name: String) =
+      if (isUnnamedEnum(node, name)) {
+        onlyOne(byFileAndFullName.getOrElse((file, name), Nil)).flatMap(renamed.get)
+      } else if (placedPerDeclaration.contains((file, name))) {
+        placeByDeclaration(node, file, name)
+          .map { place =>
+            declarationAt(byPlaceAndName.getOrElse((place.filename, Option(place.line), name), Nil), place)
+              .map(typeDecl => renamed.getOrElse(typeDecl, typeDecl.fullName))
+          }
+          .getOrElse(placedByFile(node, file, name))
+      } else {
+        placedByFile(node, file, name)
+      }
+    val retyped = cpg.all.flatMap { node =>
+      for {
+        typeFullName <- node.propertyOption(Properties.TypeFullName)
+        name = baseTypeName(typeFullName)
+        if renamedNames.contains(name) || namesPlacedPerDeclaration.contains(name)
+        file    <- fileOf(node)
+        newName <- newNameOf(node, file, name)
+        if newName != name
+      } yield (node, typeFullName, newName + typeFullName.drop(name.length))
+    }.l
+    retyped.foreach { case (node, _, newTypeFullName) =>
+      dstGraph.setNodeProperty(node, PropertyNames.TypeFullName, newTypeFullName)
+    }
+    retyped
+  }
+
+  /** Whether `node` is the type ref of an unnamed enum (`<enum>0`), which c2cpg makes the base of an access to one of
+    * its enumerators. Such an enum is declared in the file of the access, where nothing else names it, and a file's
+    * unnamed enum is renamed like any other type decl when another file has one of the same name.
+    */
+  private def isUnnamedEnum(node: StoredNode, name: String): Boolean =
+    node.isInstanceOf[TypeRef] && isUnnamedEnumName(name)
+
+  private def isUnnamedEnumName(name: String): Boolean = name.drop(name.lastIndexOf('.') + 1).startsWith("<enum>")
+
+  /** The file of a node. The parameters and return of a method that FunctionDeclNodePass creates for a function that is
+    * only declared have no AST path to a file; their method's filename is the file that declares it.
+    */
+  private def fileOf(node: StoredNode): Option[String] = node.file.name.headOption.orElse(node match {
+    case _: (MethodParameterIn | MethodReturn) => node._astIn.collectFirst { case method: Method => method.filename }
+    case _                                     => None
+  })
+
+  private def placeByDeclaration(node: StoredNode, file: String, name: String): Option[TypePlace] = {
+    def at(line: Option[Int], column: Option[Int], variableName: String) =
+      typeUsesAt.get(TypeUseAt(file, line, column, variableName, name))
+    node match {
+      case parameter: MethodParameterIn => at(parameter.lineNumber, parameter.columnNumber, parameter.name)
+      case local: Local                 => at(local.lineNumber, local.columnNumber, local.name)
+      case member: Member               => at(member.lineNumber, member.columnNumber, member.name)
+      case methodReturn: MethodReturn   => at(methodReturn.lineNumber, methodReturn.columnNumber, "")
+      case identifier: Identifier       =>
+        identifier._refOut
+          .collectFirst { case declaration: (MethodParameterIn | Local) => declaration }
+          .flatMap(placeByDeclaration(_, file, name))
+      case _ => None
+    }
+  }
+
+  /** Of the type decls of one name at one place, the one a use of the name means: the one at the place's column if it
+    * has one, as for a nested class and an unnamed struct named alike on one line. A struct and its typedef of the same
+    * name share their line (`typedef struct S {...} S;`); the typedef is the one whose alias is its own fullName.
+    */
+  private def declarationAt(typeDecls: List[TypeDecl], place: TypePlace): Option[TypeDecl] = typeDecls match {
+    case List(typeDecl) => Option(typeDecl)
+    case _              =>
+      place.column.flatMap(column => onlyOne(typeDecls.filter(_.columnNumber.contains(column)))).orElse {
+        onlyOne(
+          typeDecls.filter(typeDecl => typeDecl.aliasTypeFullName.contains(typeDecl.fullName) != place.isComposite)
+        )
       }
   }
 
@@ -218,6 +371,31 @@ object FullNameUniquenessPass {
 
   /** The file, line and column of a declaration that a type decl's alias may name, as CDT resolves the aliased type. */
   private[c2cpg] final case class AliasTarget(filename: String, line: Int, column: Option[Int])
+
+  /** A struct, union, enum or typedef name that the nodes of a file are typed with. */
+  private[c2cpg] final case class TypeUse(filename: String, typeName: String)
+
+  /** A declaration typed with a name that is both a struct, union or enum tag and an unrelated typedef, by the file,
+    * line and column its node is created at and the name of the variable, parameter or member it declares (empty for a
+    * function's return).
+    */
+  private[c2cpg] final case class TypeUseAt(
+    filename: String,
+    line: Option[Int],
+    column: Option[Int],
+    variableName: String,
+    typeName: String
+  )
+
+  /** The file and line of the declaration of a type name that a file sees, and whether it is a struct, union or enum
+    * (`isComposite`) rather than a typedef. The column, where known, tells declarations on one line apart.
+    */
+  private[c2cpg] final case class TypePlace(
+    filename: String,
+    line: Int,
+    isComposite: Boolean,
+    column: Option[Int] = None
+  )
 
   /** The name a type is spelled from, without the pointer, reference, array or function parts that follow it: `Value`
     * for `Value*` or `Value[4]`.

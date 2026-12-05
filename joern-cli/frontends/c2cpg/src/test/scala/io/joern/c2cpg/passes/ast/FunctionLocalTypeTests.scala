@@ -34,7 +34,7 @@ class FunctionLocalTypeTests extends C2CpgSuite {
     "be the one internal TYPE_DECL for that type" in {
       inside(cpg.typeDecl.nameExact("Local").l) { case List(local) =>
         local.isExternal shouldBe false
-        local.fullName shouldBe "Local"
+        local.fullName shouldBe "f(const char*,int).Local"
         local.filename shouldBe "test.cpp"
       }
     }

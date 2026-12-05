@@ -258,7 +258,7 @@ trait AstForPrimitivesCreator { this: AstCreator =>
   }
 
   private def qualifiedNameOf(binding: ICPPBinding): Option[String] =
-    safeCdtCall(binding.getQualifiedName.mkString("."))
+    safeCdtCall(typeQualifiedName(binding))
 
   /** Allowlist of binding kinds that may appear as a qualifier and be turned into a TYPE_REF. */
   private def qualifiedNameForBinding(binding: IBinding): Option[String] = binding match {
