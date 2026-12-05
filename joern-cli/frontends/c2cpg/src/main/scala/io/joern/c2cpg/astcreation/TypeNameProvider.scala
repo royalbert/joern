@@ -198,19 +198,22 @@ trait TypeNameProvider { this: AstCreator =>
 
   protected def functionInstanceToSignature(function: ICPPFunctionInstance, tpe: IFunctionType): String = {
     safeCdtCall(function.getSpecializedBinding) match {
-      case Some(binding: ICPPFunctionTemplate) =>
-        // named as the template's METHOD, whose return may depend on a template parameter as its parameters do
-        val returnType =
-          if (hasDeducedReturnType(binding)) cleanType(safeGetType(tpe.getReturnType))
-          else safeCdtCall(binding.getType.getReturnType).map(signatureType).getOrElse(Defines.Any)
-        val parameterTypes =
-          binding.getParameters.map(parameter =>
-            safeCdtCall(parameter.getType).map(signatureType).getOrElse(Defines.Any)
-          )
-        val variadicString = variadicStringForFunction(tpe)
-        StringUtils.normalizeSpace(s"$returnType(${parameterTypes.mkString(",")}$variadicString)")
-      case _ => functionTypeToSignature(tpe)
+      case Some(binding: ICPPFunctionTemplate) => templateCallSignature(binding, tpe)
+      case _                                   => functionTypeToSignature(tpe)
     }
+  }
+
+  /** The signature of a call of an instance of `template`, whose type at the call is `tpe`, named as the template's
+    * METHOD: its parameter types and return as the template declares them (a deduced return as the call has it).
+    */
+  protected def templateCallSignature(template: ICPPFunctionTemplate, tpe: IFunctionType): String = {
+    val returnType =
+      if (hasDeducedReturnType(template)) cleanType(safeGetType(tpe.getReturnType))
+      else safeCdtCall(template.getType.getReturnType).map(signatureType).getOrElse(Defines.Any)
+    val parameterTypes =
+      safeCdtCall(template.getType.getParameterTypes.toSeq).getOrElse(Seq.empty).map(signatureType)
+    val variadicString = variadicStringForFunction(tpe)
+    StringUtils.normalizeSpace(s"$returnType(${parameterTypes.mkString(",")}$variadicString)")
   }
 
   protected def functionTypeToSignature(tpe: IFunctionType): String = {
@@ -296,6 +299,283 @@ trait TypeNameProvider { this: AstCreator =>
 
   private val ElaboratedKeywords = Set("struct", "class", "union", "enum", "typename")
 
+  /** The template arguments of a class or function specialization as a signature writes them, e.g. `<int,3>`. */
+  protected def signatureTemplateArguments(instance: ICPPTemplateInstance): Option[String] =
+    safeCdtCall(templateArgumentsName(instanceArguments(instance), 0, templateParameters(instance))).flatten
+
+  /** A function template's template parameter list as its signature writes it, after the function's qualifiers:
+    * [temp.over.link] makes it part of a function template's signature, so two templates that differ only there
+    * (`enable_if` in a template parameter) are different functions: `h:int(T)<template<typename,int>>`. Parameter names
+    * and default arguments are not part of it. Empty for any other function.
+    */
+  protected def templateHeadSuffix(function: IBinding): String = function match {
+    case template: ICPPFunctionTemplate =>
+      safeCdtCall(templateParameterList(template.getTemplateParameters.toSeq, 0)).flatten
+        .map(head => s"<template<$head>>")
+        .getOrElse("")
+    case _ => ""
+  }
+
+  private def templateParameterList(parameters: Seq[ICPPTemplateParameter], depth: Int): Option[String] = {
+    val parts = parameters.map { parameter =>
+      val pack = if (parameter.isParameterPack) "..." else ""
+      val part = parameter match {
+        case _: ICPPTemplateTypeParameter                         => Some("typename")
+        case template: ICPPTemplateTemplateParameter if depth < 8 =>
+          templateParameterList(template.getTemplateParameters.toSeq, depth + 1).map(inner => s"template<$inner>class")
+        case nonType: ICPPTemplateNonTypeParameter =>
+          // its own cv-qualifiers are not part of it ([temp.param]/5)
+          safeCdtCall(renderedSignatureType(nonType.getType, "", NoQualifiers, top = true, depth = 0)).flatten
+            .orElse(declaredTemplateParameterType(nonType))
+        case _ => None
+      }
+      part.map(_ + pack)
+    }
+    Option.when(parts.forall(_.isDefined))(parts.flatten.mkString(","))
+  }
+
+  /** A non-type template parameter's type as written, where CDT's type for it has a part that cannot be named. */
+  private def declaredTemplateParameterType(parameter: ICPPTemplateNonTypeParameter): Option[String] = {
+    parameter match {
+      case internal: ICPPInternalBinding =>
+        val nodes = Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+        nodes.iterator
+          .flatMap { node =>
+            Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(4).collectFirst {
+              case declaration: ICPPASTParameterDeclaration => declaration
+            }
+          }
+          .nextOption()
+          .flatMap { declaration =>
+            safeCdtCall(ASTStringUtil.getSignatureString(declaration.getDeclSpecifier, declaration.getDeclarator))
+              .flatMap(declaredSignatureTypeName)
+          }
+      case _ => None
+    }
+  }
+
+  private val UnaryOperators: Map[Int, String] = Map(
+    IASTUnaryExpression.op_plus                -> "+",
+    IASTUnaryExpression.op_minus               -> "-",
+    IASTUnaryExpression.op_star                -> "*",
+    IASTUnaryExpression.op_amper               -> "&",
+    IASTUnaryExpression.op_tilde               -> "~",
+    IASTUnaryExpression.op_not                 -> "!",
+    IASTUnaryExpression.op_sizeof              -> "sizeof ",
+    IASTUnaryExpression.op_noexcept            -> "noexcept",
+    IASTUnaryExpression.op_sizeofParameterPack -> "sizeof...",
+    IASTUnaryExpression.op_prefixIncr          -> "++",
+    IASTUnaryExpression.op_prefixDecr          -> "--",
+    IASTUnaryExpression.op_throw               -> "throw ",
+    IASTUnaryExpression.op_typeid              -> "typeid",
+    IASTUnaryExpression.op_alignOf             -> "alignof"
+  )
+
+  private val BinaryOperators: Map[Int, String] = Map(
+    IASTBinaryExpression.op_multiply           -> "*",
+    IASTBinaryExpression.op_divide             -> "/",
+    IASTBinaryExpression.op_modulo             -> "%",
+    IASTBinaryExpression.op_plus               -> "+",
+    IASTBinaryExpression.op_minus              -> "-",
+    IASTBinaryExpression.op_shiftLeft          -> "<<",
+    IASTBinaryExpression.op_shiftRight         -> ">>",
+    IASTBinaryExpression.op_lessThan           -> "<",
+    IASTBinaryExpression.op_greaterThan        -> ">",
+    IASTBinaryExpression.op_lessEqual          -> "<=",
+    IASTBinaryExpression.op_greaterEqual       -> ">=",
+    IASTBinaryExpression.op_binaryAnd          -> "&",
+    IASTBinaryExpression.op_binaryXor          -> "^",
+    IASTBinaryExpression.op_binaryOr           -> "|",
+    IASTBinaryExpression.op_logicalAnd         -> "&&",
+    IASTBinaryExpression.op_logicalOr          -> "||",
+    IASTBinaryExpression.op_equals             -> "==",
+    IASTBinaryExpression.op_notequals          -> "!=",
+    IASTBinaryExpression.op_pmdot              -> ".*",
+    IASTBinaryExpression.op_pmarrow            -> "->*",
+    IASTBinaryExpression.op_assign             -> "=",
+    IASTBinaryExpression.op_threewaycomparison -> "<=>"
+  )
+
+  private val TypeIdOperators: Map[Int, String] = Map(
+    IASTTypeIdExpression.op_sizeof                            -> "sizeof",
+    IASTTypeIdExpression.op_typeid                            -> "typeid",
+    IASTTypeIdExpression.op_alignof                           -> "alignof",
+    IASTTypeIdExpression.op_sizeofParameterPack               -> "sizeof...",
+    IASTTypeIdExpression.op_has_nothrow_assign                -> "__has_nothrow_assign",
+    IASTTypeIdExpression.op_has_nothrow_copy                  -> "__has_nothrow_copy",
+    IASTTypeIdExpression.op_has_nothrow_constructor           -> "__has_nothrow_constructor",
+    IASTTypeIdExpression.op_has_trivial_assign                -> "__has_trivial_assign",
+    IASTTypeIdExpression.op_has_trivial_copy                  -> "__has_trivial_copy",
+    IASTTypeIdExpression.op_has_trivial_constructor           -> "__has_trivial_constructor",
+    IASTTypeIdExpression.op_has_trivial_destructor            -> "__has_trivial_destructor",
+    IASTTypeIdExpression.op_has_virtual_destructor            -> "__has_virtual_destructor",
+    IASTTypeIdExpression.op_is_abstract                       -> "__is_abstract",
+    IASTTypeIdExpression.op_is_class                          -> "__is_class",
+    IASTTypeIdExpression.op_is_empty                          -> "__is_empty",
+    IASTTypeIdExpression.op_is_enum                           -> "__is_enum",
+    IASTTypeIdExpression.op_is_pod                            -> "__is_pod",
+    IASTTypeIdExpression.op_is_polymorphic                    -> "__is_polymorphic",
+    IASTTypeIdExpression.op_is_union                          -> "__is_union",
+    IASTTypeIdExpression.op_is_literal_type                   -> "__is_literal_type",
+    IASTTypeIdExpression.op_is_standard_layout                -> "__is_standard_layout",
+    IASTTypeIdExpression.op_is_trivial                        -> "__is_trivial",
+    IASTTypeIdExpression.op_is_final                          -> "__is_final",
+    IASTTypeIdExpression.op_is_trivially_copyable             -> "__is_trivially_copyable",
+    IASTTypeIdExpression.op_has_unique_object_representations -> "__has_unique_object_representations",
+    IASTTypeIdExpression.op_is_aggregate                      -> "__is_aggregate",
+    IASTTypeIdExpression.op_is_function                       -> "__is_function"
+  )
+
+  /** An expression a type or template argument depends on (`is_int<T>::value`, `t.size()`), from CDT's evaluation of
+    * it, written as C++ writes it with `.` for `::`; `None` for a form not written here.
+    */
+  private def renderedEvaluation(evaluation: ICPPEvaluation, depth: Int): Option[String] = {
+    def inner(next: ICPPEvaluation): Option[String]                = renderedEvaluation(next, depth + 1)
+    def all(evaluations: Seq[ICPPEvaluation]): Option[Seq[String]] = {
+      val parts = evaluations.map(inner)
+      Option.when(parts.forall(_.isDefined))(parts.flatten)
+    }
+    if (depth > 16 || evaluation == null) None
+    else
+      evaluation match {
+        // a value that depends on a template parameter is a fixed evaluation of a dependent value (`N` in `A<T, N>`)
+        case fixed: EvalFixed =>
+          safeCdtCall(fixed.getValue.numberValue)
+            .map(_.toString)
+            .orElse(safeCdtCall(fixed.getValue.getEvaluation).filterNot(_ eq fixed).flatMap(inner))
+        case binding: EvalBinding =>
+          binding.getBinding match {
+            case parameter: ICPPTemplateParameter => templateParameterName(parameter)
+            // a function parameter, in a type that depends on it (`decltype(t.size())`), by its position, `@p0`, as
+            // two declarations that name it otherwise declare one function ([temp.over.link]); the `@` as in `@T0`
+            case parameter: CPPParameter =>
+              Some(binding.getFunctionParameterPosition)
+                .filter(_ >= 0)
+                .orElse(safeCdtCall(parameter.getParameterPosition).filter(_ >= 0))
+                .map(position => s"@p$position")
+            case named: ICPPBinding =>
+              safeCdtCall(named.getQualifiedName.filter(_.nonEmpty).mkString(".")).filter(_.nonEmpty)
+            case named => Option(named.getName).filter(_.nonEmpty)
+          }
+        case id: EvalID =>
+          val owner = Option(id.getFieldOwner).map(inner).getOrElse {
+            Option(id.getNameOwner) match {
+              case Some(tpe: IType)         => renderedSignatureType(tpe, "", NoQualifiers, top = false, depth + 1)
+              case Some(named: ICPPBinding) =>
+                safeCdtCall(named.getQualifiedName.filter(_.nonEmpty).mkString(".")).orElse(Some(""))
+              case _ => Some("")
+            }
+          }
+          val arguments =
+            Option(id.getTemplateArgs).map(args => templateArgumentsName(args, depth + 1)).getOrElse(Some(""))
+          for { ownerName <- owner; args <- arguments } yield {
+            val name = String.valueOf(id.getName)
+            s"${if (ownerName.isEmpty) "" else s"$ownerName."}$name$args"
+          }
+        case member: EvalMemberAccess =>
+          for {
+            owner <- inner(member.getOwnerEval)
+            name  <- Option(member.getMember).map(_.getName)
+          } yield s"$owner.$name"
+        case unary: EvalUnary =>
+          unary.getOperator match {
+            case IASTUnaryExpression.op_bracketedPrimary => inner(unary.getArgument).map(operand => s"($operand)")
+            case IASTUnaryExpression.op_postFixIncr      => inner(unary.getArgument).map(operand => s"$operand++")
+            case IASTUnaryExpression.op_postFixDecr      => inner(unary.getArgument).map(operand => s"$operand--")
+            case operator                                =>
+              UnaryOperators.get(operator).flatMap(op => inner(unary.getArgument).map(operand => s"$op$operand"))
+          }
+        case binary: EvalBinary if binary.getOperator == EvalBinary.op_arrayAccess =>
+          for {
+            array <- inner(binary.getArg1)
+            index <- inner(binary.getArg2)
+          } yield s"$array[$index]"
+        case binary: EvalBinary =>
+          for {
+            op    <- BinaryOperators.get(binary.getOperator)
+            left  <- inner(binary.getArg1)
+            right <- inner(binary.getArg2)
+          } yield s"($left$op$right)"
+        case conditional: EvalConditional =>
+          for {
+            condition <- inner(conditional.getCondition)
+            positive  <- inner(conditional.getPositive)
+            negative  <- inner(conditional.getNegative)
+          } yield s"($condition?$positive:$negative)"
+        case call: EvalFunctionCall =>
+          all(call.getArguments.toSeq).collect { case function +: arguments =>
+            s"$function(${arguments.mkString(",")})"
+          }
+        // `T(t)`, `T{t}` and `new T(t)`; a cast that is not functional (`static_cast<long>(t)`) is one too, and CDT keeps
+        // no mark of it
+        case typeId: EvalTypeId =>
+          for {
+            tpe       <- renderedSignatureType(typeId.getInputType, "", NoQualifiers, top = false, depth + 1)
+            arguments <- all(Option(typeId.getArguments).toSeq.flatten)
+          } yield {
+            val list =
+              if (typeId.usesBracedInitList) arguments.mkString("{", ",", "}") else arguments.mkString("(", ",", ")")
+            if (typeId.representsNewExpression) s"new $tpe$list" else s"$tpe$list"
+          }
+        case unaryType: EvalUnaryTypeID =>
+          for {
+            op  <- TypeIdOperators.get(unaryType.getOperator)
+            tpe <- renderedSignatureType(unaryType.getArgument, "", NoQualifiers, top = false, depth + 1)
+          } yield s"$op($tpe)"
+        case binaryType: EvalBinaryTypeId =>
+          for {
+            first  <- renderedSignatureType(binaryType.getType1, "", NoQualifiers, top = false, depth + 1)
+            second <- renderedSignatureType(binaryType.getType2, "", NoQualifiers, top = false, depth + 1)
+          } yield s"${binaryType.getOperator}($first,$second)"
+        case naryType: EvalNaryTypeId =>
+          val operands =
+            naryType.getOperands.toSeq.map(renderedSignatureType(_, "", NoQualifiers, top = false, depth + 1))
+          Option.when(operands.forall(_.isDefined))(s"${naryType.getOperator}(${operands.flatten.mkString(",")})")
+        // `(sizeof(T) + ...)`, `(... + t)`, `(t + ... + 0)`
+        case fold: EvalFoldExpression =>
+          for {
+            op       <- BinaryOperators.get(fold.getOperator).orElse(Option.when(fold.getIsComma)(","))
+            patterns <- all(fold.getExpansionPatterns.toSeq.map(unpackedExpansion))
+            pattern  <- patterns.headOption
+            init     <- Option(fold.getInitExpression).map(inner(_).map(Some(_))).getOrElse(Some(None))
+          } yield (fold.getIsLeftFold, init) match {
+            case (true, None)        => s"(...$op$pattern)"
+            case (true, Some(first)) => s"($first$op...$op$pattern)"
+            case (false, None)       => s"($pattern$op...)"
+            case (false, Some(last)) => s"($pattern$op...$op$last)"
+          }
+        case pack: EvalPackExpansion      => inner(pack.getExpansionPattern).map(pattern => s"$pattern...")
+        case comma: EvalComma             => all(comma.getArguments.toSeq).map(parts => parts.mkString("(", ",", ")"))
+        case list: EvalInitList           => all(list.getClauses.toSeq).map(parts => parts.mkString("{", ",", "}"))
+        case constructor: EvalConstructor =>
+          for {
+            tpe <- Option(constructor.getConstructor)
+              .flatMap(binding => safeCdtCall(binding.getClassOwner))
+              .flatMap(owner => renderedSignatureType(owner, "", NoQualifiers, top = false, depth + 1))
+            arguments <- all(constructor.getArguments.toSeq)
+          } yield s"$tpe(${arguments.mkString(",")})"
+        // a name that denotes an overload set (`f` in `f(t)`)
+        // with its explicit template arguments (`get<0>` in `decltype(get<0>(t))`)
+        case functions: EvalFunctionSet =>
+          val name = safeCdtCall(functions.getFunctionSet.getBindings.toSeq.headOption).flatten.collect {
+            case function: ICPPBinding =>
+              function.getQualifiedName.filter(_.nonEmpty).mkString(".")
+          }
+          val arguments = safeCdtCall(functions.getFunctionSet.getTemplateArguments) match {
+            case Some(args) => templateArgumentsName(args, depth + 1)
+            case None       => Some("")
+          }
+          for { function <- name; args <- arguments } yield s"$function$args"
+        case _ => None
+      }
+  }
+
+  /** A fold's pattern: CDT keeps it as a pack expansion, which the fold already spells with its `...`. */
+  private def unpackedExpansion(evaluation: ICPPEvaluation): ICPPEvaluation = evaluation match {
+    case pack: EvalPackExpansion => pack.getExpansionPattern
+    case other                   => other
+  }
+
   private final case class Qualifiers(const: Boolean, volatile: Boolean, restrict: Boolean) {
     def and(other: Qualifiers): Qualifiers =
       Qualifiers(const || other.const, volatile || other.volatile, restrict || other.restrict)
@@ -361,7 +641,7 @@ trait TypeNameProvider { this: AstCreator =>
           below(reference.getType, around(reference.getType, s"$operator$declarator"))
         case array: IArrayType =>
           // qualifiers of an array type are those of its elements
-          arraySize(array).flatMap(size => below(array.getType, s"$declarator[$size]", qualifiers))
+          arraySize(array, depth).flatMap(size => below(array.getType, s"$declarator[$size]", qualifiers))
         case function: IFunctionType =>
           val parameters = function.getParameterTypes.toSeq.map { parameter =>
             renderedSignatureType(parameter, "", NoQualifiers, top = true, depth + 1)
@@ -380,8 +660,11 @@ trait TypeNameProvider { this: AstCreator =>
             .orElse(safeCdtCall(ASTTypeUtil.getType(basic, false)).map(compactTypeText).filter(isNameText))
             .map(leaf)
         case parameter: ICPPTemplateParameter => templateParameterName(parameter).map(leaf)
-        case binding: IBinding                => typeBindingName(binding, depth).map(leaf)
-        case _                                => None
+        // `decltype(t.size())`, a type that depends on an expression
+        case dependent: TypeOfDependentExpression =>
+          renderedEvaluation(dependent.getEvaluation, depth + 1).map(expression => leaf(s"decltype($expression)"))
+        case binding: IBinding => typeBindingName(binding, depth).map(leaf)
+        case _                 => None
       }
   }
 
@@ -449,10 +732,14 @@ trait TypeNameProvider { this: AstCreator =>
     case _ => ""
   }
 
-  private def arraySize(array: IArrayType): Option[String] = {
+  /** An array's bound: its number, or the expression a dependent bound is (`T (&)[N]`). */
+  private def arraySize(array: IArrayType, depth: Int): Option[String] = {
     Option(array.getSize) match {
       case None       => Some("")
-      case Some(size) => safeCdtCall(size.numberValue).map(_.toString)
+      case Some(size) =>
+        safeCdtCall(size.numberValue)
+          .map(_.toString)
+          .orElse(safeCdtCall(size.getEvaluation).flatMap(renderedEvaluation(_, depth + 1)))
     }
   }
 
@@ -529,17 +816,25 @@ trait TypeNameProvider { this: AstCreator =>
     }
 
   /** A non-type template argument whose value is a number, as a name of the instance writes it: the number where the
-    * parameter's type is fixed (`Fixed<1>`), else the number with its type, `(T)N` (`Val<(int)0>`, `Val<(bool)0>`,
-    * `Val<(E)0>` with an enumeration by its full name, `Val<(int*)0>`), as values of different types are different
-    * arguments of a parameter declared `auto` or of a dependent type. `None` for a value that is not a number.
+    * parameter's type is fixed (`Fixed<1>`, `Ptr<nullptr>` for a null pointer), else the number with its type, `(T)N`
+    * (`Val<(int)0>`, `Val<(bool)0>`, `Val<(E)0>` with an enumeration by its full name, `Val<(int*)0>`), as values of
+    * different types are different arguments of a parameter declared `auto` or of a dependent type. `None` for a value
+    * that is not a number.
     */
   protected def templateValueArgument(
     argument: ICPPTemplateArgument,
     parameter: Option[ICPPTemplateParameter]
   ): Option[String] =
     safeCdtCall(argument.getNonTypeValue.numberValue).flatMap { value =>
-      if (hasFixedValueType(parameter)) Some(value.toString)
-      else {
+      if (hasFixedValueType(parameter)) {
+        // a null pointer is `nullptr`, as `0` is no argument of a parameter of pointer type
+        val pointer =
+          safeCdtCall(SemanticUtil.getNestedType(argument.getTypeOfNonTypeValue, SemanticUtil.TDEF)).exists {
+            case _: IPointerType => true
+            case _               => false
+          }
+        Some(if (pointer && value.longValue == 0) "nullptr" else value.toString)
+      } else {
         safeCdtCall(SemanticUtil.getNestedType(argument.getTypeOfNonTypeValue, SemanticUtil.TDEF | SemanticUtil.CVTYPE))
           .flatMap(tpe => safeCdtCall(renderedSignatureType(tpe, "", NoQualifiers, top = true, depth = 0)).flatten)
           .map(tpe => s"($tpe)$value")
@@ -579,21 +874,60 @@ trait TypeNameProvider { this: AstCreator =>
         renderedSignatureType(argument.getTypeValue, "", NoQualifiers, top = false, depth + 1)
       } else {
         templateValueArgument(argument, parameters, index)
-          // a template's own non-type parameter, as `templateParameterName` writes it (`Data<N>`)
+          // a value that depends on a template parameter (`Data<N>`, `enable_if<!is_int<T>::value>`), written from
+          // its evaluation, which may hold a conditional's `?` and `:`
+          .orElse(safeCdtCall(argument.getNonTypeEvaluation).flatMap(renderedEvaluation(_, depth + 1)))
+          // CDT's text of a value that depends on a template parameter is its evaluation serialized, not a name
           .orElse(
-            safeCdtCall(argument.getNonTypeEvaluation)
-              .collect { case evaluation: EvalBinding =>
-                evaluation.getBinding
-              }
-              .collect { case parameter: ICPPTemplateNonTypeParameter => parameter }
-              .flatMap(templateParameterName)
+            Option
+              .when(!safeCdtCall(argument.getNonTypeEvaluation.isValueDependent).getOrElse(true))(())
+              .flatMap(_ => safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
+              // CDT keeps no entity for an address value (`&g1` is `int *<unknown>`): such a type is written as declared
+              // (`withAddressArguments`)
+              .filter(text =>
+                text.nonEmpty && !text.contains("?") && !text.contains("#") && !text.contains("<unknown>")
+              )
           )
-          .orElse(safeCdtCall(ASTTypeUtil.getArgumentString(argument, false)).map(compactTypeText))
-          .filter(text => text.nonEmpty && !text.contains("?") && !text.contains("#"))
       }
     }
     Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))
   }
+
+  /** The text of a type as written in `node`, with each address of an entity among its template arguments written by
+    * the entity's full name: `Ptr<&g1>` is `Ptr<&n::g1>` where `g1` is `n::g1`. CDT keeps no entity for such a value
+    * (it gives `&g1` the value `int *<unknown>`) and so gives `Ptr<&g1>` and `Ptr<&g2>` one type, which only the text
+    * tells apart.
+    */
+  protected def withAddressArguments(node: IASTNode, text: String): String = {
+    def addresses(node: IASTNode, depth: Int): Seq[(String, String)] = {
+      val own = node match {
+        case templateId: ICPPASTTemplateId =>
+          templateId.getTemplateArguments.toSeq.collect {
+            case unary: IASTUnaryExpression if unary.getOperator == IASTUnaryExpression.op_amper =>
+              unary.getOperand match {
+                case id: IASTIdExpression =>
+                  safeGetBinding(id.getName)
+                    .collect { case binding: ICPPBinding => binding }
+                    .flatMap(binding => safeCdtCall(ASTTypeUtil.getQualifiedName(binding)))
+                    .map(qualified => (id.getName.toString, qualified))
+                case _ => None
+              }
+          }.flatten
+        case _ => Seq.empty
+      }
+      if (depth > 8) own else own ++ node.getChildren.toSeq.flatMap(addresses(_, depth + 1))
+    }
+    addresses(node, 0).foldLeft(text) { case (written, (name, qualified)) =>
+      val pattern = s"&\\s*(::)?${java.util.regex.Pattern.quote(name)}(?![A-Za-z0-9_])"
+      written.replaceAll(pattern, java.util.regex.Matcher.quoteReplacement(s"&$qualified"))
+    }
+  }
+
+  /** Whether CDT's type holds a value it does not know, as the address of an entity among a template instance's
+    * arguments (`Ptr<&g1>` is `Ptr<int *<unknown>>`).
+    */
+  protected def hasUnknownValue(tpe: IType): Boolean =
+    safeCdtCall(ASTTypeUtil.getType(tpe, false)).exists(_.contains("<unknown>"))
 
   /** Joins the parts of a type name, with a space only between two words (`const S*`, `unsigned long`, `const @T0`). */
   private def joinedTypeParts(parts: Seq[String]): String = {

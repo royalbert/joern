@@ -18,10 +18,13 @@ import org.eclipse.cdt.internal.core.dom.parser.cpp.{
   CPPASTFoldExpression,
   CPPASTIdExpression,
   CPPASTQualifiedName,
-  CPPClosureType
+  CPPClosureType,
+  ICPPInternalBinding
 }
+import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.Try
 
 trait AstForExpressionsCreator { this: AstCreator =>
@@ -140,19 +143,31 @@ trait AstForExpressionsCreator { this: AstCreator =>
     val op        = OperatorMap.getOrElse(bin.getOperator, Defines.OperatorUnknown)
     val callNode_ = resolvedFreeOperator(bin) match {
       case Some(overload) =>
-        // an operator template's instance is named as the template, as the call of a function template's instance is
-        val parameters = overload match {
-          case instance: ICPPFunctionInstance =>
+        // an operator template's instance is named as the template, and an explicit specialization as itself, as the
+        // call of a function template's instance is
+        val specialization = explicitSpecialization(overload).map(_._1)
+        val parameters     = (specialization, overload) match {
+          case (Some(explicit), _)                    => safeCdtCall(explicit.getType).map(functionTypeToSignature)
+          case (None, instance: ICPPFunctionInstance) =>
             safeCdtCall(instance.getType).map(functionInstanceToSignature(instance, _))
-          case member if templateMember(member).isDefined =>
+          case (None, member) if templateMember(member).isDefined =>
             templateMember(member)
               .flatMap(templateSide => safeCdtCall(templateSide.getType))
               .map(functionTypeToSignature)
           case _ => safeCdtCall(overload.getType).map(functionTypeToSignature)
         }
-        val signature = parameters.getOrElse(X2CpgDefines.UnresolvedSignature)
-        val name      =
-          stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(overload.getQualifiedName.mkString("."))))
+        val template = specialization match {
+          case Some(_) => None
+          case None    =>
+            templateMember(overload).orElse(overload match {
+              case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
+              case _                              => None
+            })
+        }
+        val signature = parameters
+          .map(parameterList => s"$parameterList${template.map(templateHeadSuffix).getOrElse("")}")
+          .getOrElse(X2CpgDefines.UnresolvedSignature)
+        val name = functionQualifiedName(specialization.getOrElse(overload), specialization.isDefined)
         callNode(
           bin,
           code(bin),
@@ -254,30 +269,42 @@ trait AstForExpressionsCreator { this: AstCreator =>
       case Some(functionType: ICPPFunctionType) =>
         functionNameExpr match {
           case idExpr: CPPASTIdExpression if safeGetBinding(idExpr).exists(_.isInstanceOf[ICPPFunction]) =>
-            val function  = idExpr.getName.getBinding.asInstanceOf[ICPPFunction]
-            val name      = replaceOperator(StringUtils.normalizeSpace(idExpr.getName.getLastName.toString))
-            val signature = if (function.isExternC) { "" }
-            else {
-              val parameters = function match {
-                case functionInstance: ICPPFunctionInstance =>
-                  functionInstanceToSignature(functionInstance, functionType)
-                case member if templateMember(member).isDefined =>
-                  functionTypeToSignature(
-                    templateMember(member)
-                      .flatMap(templateSide => safeCdtCall(templateSide.getType))
-                      .getOrElse(functionType)
-                  )
-                case _ => functionTypeToSignature(functionType)
+            val function              = idExpr.getName.getBinding.asInstanceOf[ICPPFunction]
+            val name                  = replaceOperator(StringUtils.normalizeSpace(idExpr.getName.getLastName.toString))
+            val (fullName, signature) = mergedDeclarationName(function, functionType, call).getOrElse {
+              val specialization = explicitSpecialization(function).map(_._1)
+              val signature      = if (function.isExternC) { "" }
+              else {
+                val parameters = (specialization, function) match {
+                  case (Some(explicit), _)                            => functionTypeToSignature(explicit.getType)
+                  case (None, functionInstance: ICPPFunctionInstance) =>
+                    functionInstanceToSignature(functionInstance, functionType)
+                  case (None, member) if templateMember(member).isDefined =>
+                    functionTypeToSignature(
+                      templateMember(member)
+                        .flatMap(templateSide => safeCdtCall(templateSide.getType))
+                        .getOrElse(functionType)
+                    )
+                  case _ => functionTypeToSignature(functionType)
+                }
+                // a member function called without an object expression has the qualifiers of its METHOD's signature, and a
+                // template's instance the template's head
+                val template = specialization match {
+                  case Some(_) => None
+                  case None    =>
+                    templateMember(function).orElse(function match {
+                      case instance: ICPPFunctionInstance => safeCdtCall(instance.getSpecializedBinding)
+                      case _                              => None
+                    })
+                }
+                s"$parameters${qualifierSuffix(functionType)}${template.map(templateHeadSuffix).getOrElse("")}"
               }
-              // a member function called without an object expression has the qualifiers of its METHOD's signature
-              s"$parameters${qualifierSuffix(functionType)}"
-            }
-            val fullName = if (function.isExternC) {
-              StringUtils.normalizeSpace(name)
-            } else {
-              val fullNameNoSig =
-                stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(function.getQualifiedName.mkString("."))))
-              s"$fullNameNoSig:$signature"
+              val fullName = if (function.isExternC) {
+                StringUtils.normalizeSpace(name)
+              } else {
+                s"${functionQualifiedName(specialization.getOrElse(function), specialization.isDefined)}:$signature"
+              }
+              (fullName, signature)
             }
             val callCpgNode = callNode(
               call,
@@ -296,16 +323,36 @@ trait AstForExpressionsCreator { this: AstCreator =>
             val args        = call.getArguments.toList.map(a => astForNode(a))
 
             val method = fieldRefExpr.getFieldName.getBinding.asInstanceOf[ICPPMethod]
-            // a member of a class template instance is called as the template's member
-            val target     = templateMember(method).getOrElse(method)
+            // a call of an explicitly specialized member function template is a call of the specialization
+            val specialization = explicitSpecialization(method).map(_._1)
+            // a member of a class template instance is called as the template's member, an instance of a member
+            // function template as the template
+            val target = specialization
+              .orElse(templateMember(method))
+              .orElse(method match {
+                case instance: ICPPFunctionInstance =>
+                  safeCdtCall(instance.getSpecializedBinding).collect { case template: ICPPFunction => template }
+                case _ => None
+              })
+              .getOrElse(method)
             val qualifiers = safeCdtCall(target.getType).map(qualifierSuffix).getOrElse("")
             // TODO This wont do if the name is a reference.
             val name =
               stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.toString)))
             val targetType = if (target eq method) functionType else safeCdtCall(target.getType).getOrElse(functionType)
-            val signature  = s"${functionTypeToSignature(targetType)}$qualifiers"
-            val classFullName = safeGetType(stripCvQualifiers(fieldRefExpr.getFieldOwnerType))
-            val fullName      = s"$classFullName.$name:$signature"
+            val signature  = {
+              val parameters = target match {
+                case template: ICPPFunctionTemplate => templateCallSignature(template, functionType)
+                case _                              => functionTypeToSignature(targetType)
+              }
+              s"$parameters$qualifiers${templateHeadSuffix(target)}"
+            }
+            val fullName = if (specialization.isDefined || specializedOwnerName(target).isDefined) {
+              // named by the specialization it is a member of, which the receiver's class does not tell
+              s"${functionQualifiedName(target, specialization.isDefined)}:$signature"
+            } else {
+              s"${safeGetType(stripCvQualifiers(fieldRefExpr.getFieldOwnerType))}.$name:$signature"
+            }
 
             val (dispatchType, receiver) =
               if (isVirtual(method)) {
@@ -333,8 +380,11 @@ trait AstForExpressionsCreator { this: AstCreator =>
           safeCdtCall(evaluation.getOverload).flatMap(overload =>
             safeCdtCall(templateMember(overload).getOrElse(overload).getType)
           )
-        val functionSignature = functionType.map(functionTypeToSignature).getOrElse(X2CpgDefines.UnresolvedSignature)
-        val name              = Defines.OperatorCall
+        val operatorTemplate  = safeCdtCall(evaluation.getOverload).flatMap(overload => templateMember(overload))
+        val functionSignature = functionType
+          .map(tpe => s"${functionTypeToSignature(tpe)}${operatorTemplate.map(templateHeadSuffix).getOrElse("")}")
+          .getOrElse(X2CpgDefines.UnresolvedSignature)
+        val name = Defines.OperatorCall
         classType match {
           case lambdaType: CPPClosureType =>
             val lambdaSignature = lambdaType.getDefinition match {
@@ -355,7 +405,10 @@ trait AstForExpressionsCreator { this: AstCreator =>
             val args        = call.getArguments.toList.map(a => astForNode(a))
             createCallAst(callCpgNode, args, receiver = Some(receiverAst))
           case _ =>
-            val classFullName = safeGetType(classType)
+            val classFullName = safeCdtCall(evaluation.getOverload)
+              .collect { case method: ICPPMethod => method }
+              .flatMap(method => specializedOwnerName(method))
+              .getOrElse(safeGetType(classType))
             // The resolved overload is the very declaration this call must link to; naming it the way
             // the declaration side does keeps CALL.methodFullName equal to METHOD.fullName.
             val operatorName = safeCdtCall(evaluation.getOverload)
@@ -389,11 +442,166 @@ trait AstForExpressionsCreator { this: AstCreator =>
     }
   }
 
+  /** The name of a function called with a parameter type that is an instance of a template with the address of an
+    * entity among its arguments (`f(Ptr<&g1>)`), as its METHOD is named (`withAddressArguments`). CDT gives `Ptr<&g1>`
+    * and `Ptr<&g2>` one type, and so makes one function of `f(Ptr<&g1>)` and `f(Ptr<&g2>)`; the declaration called is
+    * then the one whose parameter types as written are the call's argument types as written, where the arguments write
+    * them (`f(Ptr<&g1>())`, or a variable declared `Ptr<&g1> p`). `None` for any other call, or where no one
+    * declaration matches.
+    */
+  private def mergedDeclarationName(
+    function: ICPPFunction,
+    functionType: IFunctionType,
+    call: IASTFunctionCallExpression
+  ): Option[(String, String)] = {
+    val unnamed = safeCdtCall(functionType.getParameterTypes.toSeq).getOrElse(Seq.empty).map(hasUnknownValue)
+    function match {
+      case internal: ICPPInternalBinding if unnamed.contains(true) =>
+        val nodes = (Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten)
+          .filter(_ != null)
+          .flatMap(node =>
+            Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(8).collectFirst {
+              case declarator: IASTFunctionDeclarator if !declarator.getParent.isInstanceOf[IASTDeclarator] =>
+                declarator.getParent match {
+                  case definition: IASTFunctionDefinition => definition: FullNameProvider.MethodLike
+                  case _                                  => declarator: FullNameProvider.MethodLike
+                }
+            }
+          )
+          .distinct
+        val named = nodes.map(node => (node, methodFullNameInfo(node)))
+        if (named.map(_._2.fullName).distinct.size == 1)
+          named.headOption.map(_._2).map(info => (info.fullName, info.signature))
+        else {
+          val arguments = call.getArguments.toSeq.map(writtenArgumentType)
+          val matching  = named.filter { case (node, _) =>
+            val declared = declaredParameterTypes(node, unnamed.size)
+            declared.size == unnamed.size && unnamed.indices.forall { index =>
+              !unnamed(index) || arguments.lift(index).flatten.exists(declared(index).contains)
+            }
+          }
+          Option
+            .when(matching.map(_._2.fullName).distinct.size == 1)(matching.head._2)
+            .map(info => (info.fullName, info.signature))
+        }
+      case _ => None
+    }
+  }
+
+  /** The type of a call's argument as written, as a signature writes a declared parameter type: of a temporary
+    * (`Ptr<&g1>()`), or of a variable or parameter declared with it (`Ptr<&g1> p`). `None` for any other argument.
+    */
+  private def writtenArgumentType(argument: IASTInitializerClause): Option[String] = {
+    val specifier = argument match {
+      case construction: ICPPASTSimpleTypeConstructorExpression => Option(construction.getDeclSpecifier)
+      case call: IASTFunctionCallExpression                     =>
+        call.getFunctionNameExpression match {
+          case id: IASTIdExpression if id.getName.getLastName.isInstanceOf[ICPPASTTemplateId] => Some(id.getName)
+          case _                                                                              => None
+        }
+      case id: IASTIdExpression =>
+        safeGetBinding(id.getName).collect { case variable: (ICPPInternalBinding & IVariable) => variable }.flatMap {
+          variable =>
+            (Option(variable.getDefinition).toSeq ++ Option(variable.getDeclarations).toSeq.flatten)
+              .filter(_ != null)
+              .flatMap(name => Option(name.getParent))
+              .collectFirst {
+                case declarator: IASTDeclarator if declarator.getPointerOperators.isEmpty =>
+                  declarator.getParent match {
+                    case simple: IASTSimpleDeclaration       => Option(simple.getDeclSpecifier)
+                    case parameter: IASTParameterDeclaration => Option(parameter.getDeclSpecifier)
+                    case _                                   => None
+                  }
+              }
+              .flatten
+        }
+      case _ => None
+    }
+    specifier.flatMap {
+      case named: IASTNamedTypeSpecifier =>
+        declaredSignatureTypeName(withAddressArguments(named, ASTStringUtil.getSignatureString(named, null)))
+      case name: IASTName => declaredSignatureTypeName(withAddressArguments(name, name.toString))
+      case _              => None
+    }
+  }
+
+  /** The explicit specialization in this translation unit that a call's function is, with its declarator, if any: of a
+    * function template (`template <> bool C::is<0>() const`), or of a member of a class template for one instance
+    * (`template <> void A<char>::f()`). CDT binds a call of an explicitly specialized function template to an instance
+    * that does not know the specialization, although the specialization's own name binds to an instance of the same
+    * template with the same arguments, and records neither as an explicit specialization.
+    */
+  private def explicitSpecialization(function: ICPPFunction): Option[(ICPPFunction, IASTFunctionDeclarator)] = {
+    function match {
+      case instance: ICPPFunctionInstance =>
+        safeCdtCall(instance.getSpecializedBinding).flatMap { template =>
+          explicitFunctionSpecializations.find {
+            case (specialization: ICPPFunctionInstance, _) =>
+              specialization.getSpecializedBinding == template &&
+              sameTemplateArguments(specialization.getTemplateArguments, instance.getTemplateArguments)
+            case _ => false
+          }
+        }
+      case member: ICPPSpecialization =>
+        explicitFunctionSpecializations.find {
+          case (_: ICPPFunctionInstance, _)            => false
+          case (specialization: ICPPSpecialization, _) =>
+            (specialization eq member) || specialization.getSpecializedBinding == member.getSpecializedBinding &&
+            sameOwner(specialization, member)
+          case _ => false
+        }
+      case _ => None
+    }
+  }
+
+  private def sameOwner(left: IBinding, right: IBinding): Boolean = {
+    (safeCdtCall(left.getOwner), safeCdtCall(right.getOwner)) match {
+      case (Some(leftOwner: IType), Some(rightOwner: IType)) => leftOwner.isSameType(rightOwner)
+      case _                                                 => false
+    }
+  }
+
+  private def sameTemplateArguments(left: Array[ICPPTemplateArgument], right: Array[ICPPTemplateArgument]): Boolean =
+    left.length == right.length && left.zip(right).forall { case (leftArgument, rightArgument) =>
+      leftArgument.isSameValue(rightArgument)
+    }
+
+  /** The explicit specializations of functions (`template <> ...`) in this translation unit, in source order, with the
+    * binding each one's name has.
+    */
+  private lazy val explicitFunctionSpecializations: List[(ICPPFunction, IASTFunctionDeclarator)] = {
+    val found = mutable.ListBuffer.empty[(ICPPFunction, IASTFunctionDeclarator)]
+    cdtAst.accept(new ASTVisitor() {
+      shouldVisitDeclarations = true
+      override def visit(declaration: IASTDeclaration): Int = {
+        declaration match {
+          case specialization: ICPPASTTemplateSpecialization =>
+            val declarators = specialization.getDeclaration match {
+              case definition: IASTFunctionDefinition => Seq(definition.getDeclarator)
+              case simple: IASTSimpleDeclaration      => simple.getDeclarators.toSeq
+              case _                                  => Seq.empty
+            }
+            declarators.collect { case declarator: IASTFunctionDeclarator => declarator }.foreach { declarator =>
+              safeCdtCall(declarator.getName.resolveBinding()).foreach {
+                case specialized: ICPPFunctionInstance => found += specialized -> declarator
+                case specialized: ICPPFunction if specialized.isInstanceOf[ICPPSpecialization] =>
+                  found += specialized -> declarator
+                case _ =>
+              }
+            }
+          case _ =>
+        }
+        ASTVisitor.PROCESS_CONTINUE
+      }
+    })
+    found.toList
+  }
+
   /** The member of a class template that a member of one of its instances is, whose METHOD a call of it links to: a
     * call of `put` on a `Box<int>` calls `Box<T>::put`, named `Box.put:void(const T&)`, as a call of a function
     * template's instance is named as the template. `None` for any other function.
     */
-  private def templateMember(function: ICPPFunction, depth: Int = 0): Option[ICPPFunction] = function match {
+  protected def templateMember(function: ICPPFunction, depth: Int = 0): Option[ICPPFunction] = function match {
     // an instance of a member template of a class template instance (`c.take(d)` with `Box<int>& c`) calls the class
     // template's member template; an instance of any other function template is named from its template elsewhere
     case instance: ICPPTemplateInstance if depth < 8 =>

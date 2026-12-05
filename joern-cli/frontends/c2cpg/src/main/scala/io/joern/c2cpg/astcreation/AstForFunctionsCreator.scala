@@ -77,6 +77,7 @@ trait AstForFunctionsCreator { this: AstCreator =>
           isExternal = false
         )
         registerMethodDeclaration(fullName, methodInfo)
+        registerOverrides(funcDecl, fullName, signature)
         Ast()
       case Some(variable: (CVariable | CPPVariable)) =>
         val name       = shortName(funcDecl)
@@ -106,6 +107,7 @@ trait AstForFunctionsCreator { this: AstCreator =>
     val filename                                                  = fileName(funcDef)
     val MethodFullNameInfo(name, fullName, signature, returnType) = methodFullNameInfo(funcDef)
     registerMethodDefinition(fullName)
+    registerOverrides(funcDef.getDeclarator, fullName, signature)
     val isConstructor                 = bindsToConstructor(funcDef) && fullName.contains(s".$name:")
     val shouldCreateFunctionReference = typeRefIdStack.headOption.isEmpty
     val methodRefNode_                = if (!shouldCreateFunctionReference) { None }
@@ -194,6 +196,21 @@ trait AstForFunctionsCreator { this: AstCreator =>
     methodAstParentStack.collectFirst { case t: NewTypeDecl => (t.label, t.fullName) }.getOrElse {
       (methodAstParentStack.head.label, methodAstParentStack.head.properties("FULL_NAME").toString)
     }
+  }
+
+  /** Registers, for the method `declarator` declares, the signature of each member of a class template instance that it
+    * overrides, where its own signature differs: `int v(int) override` in `struct D : Box<int>` overrides
+    * `Box<int>::v`, whose METHOD is the template's `Box.v:int(T)`, so a virtual call named by it finds the override
+    * only through a binding under that signature, which FunctionDeclNodePass writes in the override's class.
+    */
+  protected def registerOverrides(declarator: IASTFunctionDeclarator, fullName: String, signature: String): Unit = {
+    val overridden = for {
+      function   <- safeGetBinding(declarator.getName).collect { case cppMethod: ICPPMethod => cppMethod }.toSeq
+      base       <- safeCdtCall(ClassTypeHelper.findOverridden(function).toSeq).getOrElse(Seq.empty)
+      member     <- templateMember(base).toSeq
+      memberType <- safeCdtCall(member.getType).toSeq
+    } yield s"${functionTypeToSignature(memberType)}${qualifierSuffix(memberType)}"
+    overridden.distinct.filterNot(_ == signature).foreach(registerOverrideSignature(fullName, _))
   }
 
   protected def createFunctionBinding(method: NewMethod): Ast = {

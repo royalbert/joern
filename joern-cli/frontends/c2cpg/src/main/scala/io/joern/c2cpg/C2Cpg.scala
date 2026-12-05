@@ -45,7 +45,8 @@ class C2Cpg extends X2CpgFrontend {
 
       TypeNodePass.withRegisteredTypes(headerPass.typesSeen(), cpg).createAndApply()
       new TypeDeclNodePass(cpg, config).createAndApply()
-      new FunctionDeclNodePass(cpg, headerPass.unhandledMethodDeclarations(), config).createAndApply()
+      new FunctionDeclNodePass(cpg, headerPass.unhandledMethodDeclarations(), config, headerPass.overrideSignatures())
+        .createAndApply()
       new FullNameUniquenessPass(cpg).createAndApply()
     }
   }

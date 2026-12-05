@@ -35,7 +35,7 @@ class CdtEvaluationTextTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "ANY",
         "Test0.cpp:<global>",
         "Ts",
-        "fold_non_constant:int(@T0...)",
+        "fold_non_constant:int(@T0...)<template<typename...>>",
         "int",
         "void"
       )
@@ -43,7 +43,7 @@ class CdtEvaluationTextTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "<operator>.addition",
         "ANY",
         "Ts",
-        "fold_non_constant:int(@T0...)",
+        "fold_non_constant:int(@T0...)<template<typename...>>",
         "int",
         "void"
       )

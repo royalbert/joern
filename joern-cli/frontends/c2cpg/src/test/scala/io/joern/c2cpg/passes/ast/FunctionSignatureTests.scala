@@ -1,6 +1,7 @@
 package io.joern.c2cpg.passes.ast
 
 import io.joern.c2cpg.parser.FileDefaults
+import io.joern.c2cpg.Config
 import io.joern.c2cpg.testfixtures.C2CpgSuite
 import io.shiftleft.semanticcpg.language.*
 
@@ -92,13 +93,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be three methods, and each call links to the template it instantiates" in {
       cpg.method.nameExact("g").fullName.sorted.l shouldBe List(
-        "g:void(@T0,Box<@T0*>)",
-        "g:void(@T0,Box<@T0>)",
-        "g:void(@T0,Box<@T1>)"
+        "g:void(@T0,Box<@T0*>)<template<typename>>",
+        "g:void(@T0,Box<@T0>)<template<typename>>",
+        "g:void(@T0,Box<@T1>)<template<typename,typename>>"
       )
       cpg.call.nameExact("g").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
-        "g(1, x)" -> List("g:void(@T0,Box<@T0>)"),
-        "g(1, y)" -> List("g:void(@T0,Box<@T1>)")
+        "g(1, x)" -> List("g:void(@T0,Box<@T0>)<template<typename>>"),
+        "g(1, y)" -> List("g:void(@T0,Box<@T1>)<template<typename,typename>>")
       )
     }
   }
@@ -419,13 +420,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         .l
         .map(call => call.methodFullName -> call.callee.isExternal.l) shouldBe
         List(
-          "Box.put:void(const T&)"            -> List(false),
-          "Box.take:int(const Data<T>&)"      -> List(false),
-          "It.It:void(const Tlv*,const Tlv*)" -> List(false),
-          "It.It:void(const Tlv*,const Tlv*)" -> List(false),
-          "Url.Url:void(const char*)"         -> List(false),
-          "Copy.from:int(const Buf<N>&)"      -> List(false),
-          "Box.take2:int(Box<@T0>&)"          -> List(false)
+          "Box.put:void(const T&)"                       -> List(false),
+          "Box.take:int(const Data<T>&)"                 -> List(false),
+          "It.It:void(const Tlv*,const Tlv*)"            -> List(false),
+          "It.It:void(const Tlv*,const Tlv*)"            -> List(false),
+          "Url.Url:void(const char*)"                    -> List(false),
+          "Copy.from:int(const Buf<N>&)"                 -> List(false),
+          "Box.take2:int(Box<@T0>&)<template<typename>>" -> List(false)
         )
     }
   }
@@ -515,10 +516,13 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         |""".stripMargin)
 
     "be two methods, and each call links to its own" in {
-      cpg.method.nameExact("t").fullName.sorted.l shouldBe List("t:int(@T0)", "t:int(@T0...)")
+      cpg.method.nameExact("t").fullName.sorted.l shouldBe List(
+        "t:int(@T0)<template<typename>>",
+        "t:int(@T0...)<template<typename...>>"
+      )
       cpg.call.nameExact("t").l.map(call => call.code -> call.callee.fullName.l).sortBy(_._1) shouldBe List(
-        "t(1)"    -> List("t:int(@T0)"),
-        "t(1, 2)" -> List("t:int(@T0...)")
+        "t(1)"    -> List("t:int(@T0)<template<typename>>"),
+        "t(1, 2)" -> List("t:int(@T0...)<template<typename...>>")
       )
     }
   }
@@ -595,6 +599,199 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
         "vr.v()"  -> List("R.v:int()<volatile>")
       )
       cpg.call.nameExact("get").callee.fullName.l shouldBe List("K.get:int()<const>", "K.get:int()<const>")
+    }
+  }
+
+  "An explicit specialization of a member function template whose parameter depends on the template argument" should {
+    val cpg = code("""
+        |struct Stamp { int seconds; };
+        |template <int K> struct TypeFor;
+        |template <> struct TypeFor<1> { typedef Stamp Type; };
+        |struct Info { template <int K> void get(typename TypeFor<K>::Type& value) const; };
+        |template <> void Info::get<1>(Stamp& value) const { value.seconds = 1; }
+        |void use(Info info, Stamp stamp) { info.get<1>(stamp); }
+        |""".stripMargin)
+
+    "be named with its template argument, and the call links to it" in {
+      cpg.call.nameExact("get").l.map(call => call.methodFullName -> call.callee.fullName.l) shouldBe List(
+        "Info.get<1>:void(Stamp&)<const>" -> List("Info.get<1>:void(Stamp&)<const>")
+      )
+    }
+  }
+
+  "Explicit specializations of a member function template" should {
+    val cpg = code("""
+        |struct C {
+        |  bool a;
+        |  bool b;
+        |  template <int K> bool is() const;
+        |};
+        |template <> inline bool C::is<0>() const { return a; }
+        |template <> inline bool C::is<1>() const { return b; }
+        |void use(C c) { c.is<0>(); c.is<1>(); }
+        |""".stripMargin)
+
+    "be named with their template arguments, and each call links to its own" in {
+      cpg.method.nameExact("is").fullName.sorted.l shouldBe List(
+        "C.is:bool()<const><template<int>>",
+        "C.is<0>:bool()<const>",
+        "C.is<1>:bool()<const>"
+      )
+      cpg.call.nameExact("is").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "c.is<0>()" -> List("C.is<0>:bool()<const>"),
+        "c.is<1>()" -> List("C.is<1>:bool()<const>")
+      )
+    }
+  }
+
+  "Explicit specializations of a function template" should {
+    val cpg = code("""
+        |template <int K> int k();
+        |template <> int k<0>() { return 0; }
+        |template <> int k<1>() { return 1; }
+        |template <typename T> void put(T v) {}
+        |template <> void put<int>(int v) {}
+        |void use() { k<0>(); k<1>(); put(1); put(1L); }
+        |""".stripMargin)
+
+    "be named with their template arguments, and a call links to the specialization it calls" in {
+      cpg.method.nameExact("k", "put").fullName.sorted.l shouldBe List(
+        "k:int()<template<int>>",
+        "k<0>:int()",
+        "k<1>:int()",
+        "put:void(@T0)<template<typename>>",
+        "put<int>:void(int)"
+      )
+      cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "k<0>()"  -> List("k<0>:int()"),
+        "k<1>()"  -> List("k<1>:int()"),
+        "put(1)"  -> List("put<int>:void(int)"),
+        "put(1L)" -> List("put:void(@T0)<template<typename>>")
+      )
+    }
+  }
+
+  "Members of explicit and partial specializations of a class template" should {
+    val cpg = code("""
+        |template <typename T> struct A { void f() {} };
+        |template <> struct A<int> { void f() {} };
+        |template <typename T> struct A<T*> { void f() {} };
+        |template <> void A<char>::f() {}
+        |void use(A<int>& a, A<long>& b, A<int*>& c, A<char>& d) { a.f(); b.f(); c.f(); d.f(); }
+        |""".stripMargin)
+
+    "be named by the specialization, and each call links to the member it calls" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "A.f:void()",
+        "A<T*>.f:void()",
+        "A<char>.f:void()",
+        "A<int>.f:void()"
+      )
+      cpg.call.nameExact("f").l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "a.f()" -> List("A<int>.f:void()"),
+        "b.f()" -> List("A.f:void()"),
+        "c.f()" -> List("A<T*>.f:void()"),
+        "d.f()" -> List("A<char>.f:void()")
+      )
+    }
+  }
+
+  "Function templates that differ only in their template head, or in a return that depends on an expression" should {
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename T> struct is_int { static const bool value = false; };
+        |template <> struct is_int<int> { static const bool value = true; };
+        |template <typename T, typename enable_if<is_int<T>::value, int>::type = 0> int h(T v) { return 1; }
+        |template <typename T, typename enable_if<!is_int<T>::value, int>::type = 0> int h(T v) { return 2; }
+        |template <typename T> auto sz(T t) -> decltype(t.size()) { return t.size(); }
+        |template <typename T> auto sz(T t) -> decltype(t.length()) { return t.length(); }
+        |template <typename T, int N, template <typename> class C, typename... R> void g(C<T> c, R... r) {}
+        |template <typename T> struct V { int size() { return 0; } };
+        |struct W { int length() { return 0; } };
+        |void use(V<int> v, W w) { h(1); h(1.0); sz(v); sz(w); g<int, 3>(v, 1, 2); }
+        |""".stripMargin)
+
+    "be different methods, and each call links to the template it instantiates" in {
+      cpg.method.nameExact("h", "sz", "g").fullName.sorted.l shouldBe List(
+        "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>",
+        "h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>",
+        "h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>",
+        "sz:decltype(@p0.length())(@T0)<template<typename>>",
+        "sz:decltype(@p0.size())(@T0)<template<typename>>"
+      )
+      cpg.method.nameExact("use").call.l.map(call => call.code -> call.callee.fullName.l) shouldBe List(
+        "h(1)"               -> List("h:int(@T0)<template<typename,enable_if<is_int<@T0>.value,int>.type>>"),
+        "h(1.0)"             -> List("h:int(@T0)<template<typename,enable_if<!is_int<@T0>.value,int>.type>>"),
+        "sz(v)"              -> List("sz:decltype(@p0.size())(@T0)<template<typename>>"),
+        "sz(w)"              -> List("sz:decltype(@p0.length())(@T0)<template<typename>>"),
+        "g<int, 3>(v, 1, 2)" -> List(
+          "g:void(C<@T0>,@T3...)<template<typename,int,template<typename>class,typename...>>"
+        )
+      )
+    }
+  }
+
+  "A call of a function template through a forwarding reference" should {
+    val cpg = code("template <typename T> void tr(T&& v) {}\nvoid use() { tr(1); }\n")
+
+    "be named as the template, with its template head, and link to it" in {
+      cpg.call.nameExact("tr").l.map(call => call.methodFullName -> call.callee.isExternal.l) shouldBe List(
+        "tr:void(@T0&&)<template<typename>>" -> List(false)
+      )
+    }
+  }
+
+  "Function templates that differ in a fold, a subscript, a new-expression, a pack size or a comma expression" should {
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename... T, typename enable_if<((sizeof(T) + ...) == 8), int>::type = 0> int fo(T... t) { return 1; }
+        |template <typename... T, typename enable_if<((sizeof(T) + ...) == 16), int>::type = 0> int fo(T... t) { return 2; }
+        |template <typename... T> auto lf(T... t) -> decltype((... + t)) { return (... + t); }
+        |template <typename... T> auto lf(T... t) -> decltype((t + ... + 0)) { return (t + ... + 0); }
+        |template <typename T> auto ix(T t) -> decltype(t[0]) { return t[0]; }
+        |template <typename T> auto ix(T t) -> decltype(t[1]) { return t[1]; }
+        |template <typename T> auto mk(T t) -> decltype(new T(t)) { return new T(t); }
+        |template <typename T> auto mk(T t) -> decltype(T{t}) { return T{t}; }
+        |template <typename... T> auto cnt(T... t) -> typename enable_if<(sizeof...(T) > 1), int>::type { return 0; }
+        |template <typename... T> auto cnt(T... t) -> typename enable_if<(sizeof...(T) > 2), int>::type { return 0; }
+        |template <typename T, typename U> auto ad(T t, U u) -> decltype(t + u, t) { return t; }
+        |template <typename T, typename U> auto ad(T t, U u) -> decltype(t - u, t) { return t; }
+        |""".stripMargin)
+
+    "be different methods" in {
+      cpg.method.nameExact("fo", "lf", "ix", "mk", "cnt", "ad").fullName.sorted.l shouldBe List(
+        "ad:decltype(((@p0+@p1),@p0))&(@T0,@T1)<template<typename,typename>>",
+        "ad:decltype(((@p0-@p1),@p0))&(@T0,@T1)<template<typename,typename>>",
+        "cnt:enable_if<((sizeof...(@T0)>1)),int>.type(@T0...)<template<typename...>>",
+        "cnt:enable_if<((sizeof...(@T0)>2)),int>.type(@T0...)<template<typename...>>",
+        "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==16)),int>.type>>",
+        "fo:int(@T0...)<template<typename...,enable_if<(((sizeof(@T0)+...)==8)),int>.type>>",
+        "ix:decltype(@p0[0])(@T0)<template<typename>>",
+        "ix:decltype(@p0[1])(@T0)<template<typename>>",
+        "lf:decltype((...+@p0))(@T0...)<template<typename...>>",
+        "lf:decltype((@p0+...+0))(@T0...)<template<typename...>>",
+        "mk:decltype(@T0{@p0})(@T0)<template<typename>>",
+        "mk:decltype(new @T0(@p0))(@T0)<template<typename>>"
+      )
+    }
+  }
+
+  "Function templates that differ in a type trait, where the defines give GCC's trait keywords" should {
+    // CDT reads `__is_class` as a keyword only when `__GNUC__` selects a GCC version that has it.
+    val cpg = code("""
+        |template <bool B, typename T = void> struct enable_if {};
+        |template <typename T> struct enable_if<true, T> { typedef T type; };
+        |template <typename T, typename enable_if<__is_class(T), int>::type = 0> int tr(T t) { return 1; }
+        |template <typename T, typename enable_if<__is_enum(T), int>::type = 0> int tr(T t) { return 2; }
+        |""".stripMargin).withConfig(Config().withDefines(Set("__GNUC__=13", "__GNUC_MINOR__=2")))
+
+    "be different methods" in {
+      cpg.method.nameExact("tr").fullName.sorted.l shouldBe List(
+        "tr:int(@T0)<template<typename,enable_if<__is_class(@T0),int>.type>>",
+        "tr:int(@T0)<template<typename,enable_if<__is_enum(@T0),int>.type>>"
+      )
     }
   }
 
@@ -710,8 +907,83 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
       .moreCode("template <typename U> int tw(U u) { return 1; }\ntemplate int tw<int>(int);\n", "b.cpp")
 
     "be one method, written with its template parameters by position, which the call links to" in {
-      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)")
+      cpg.method.nameExact("tw").fullName.l shouldBe List("tw:int(@T0)<template<typename>>")
       cpg.call.nameExact("tw").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
+  "A function template whose dependent return names its parameter otherwise in its declaration and its definition" should {
+    val cpg = code(
+      "struct V { int size(); };\ntemplate <typename T> auto sz(T t) -> decltype(t.size());\nint use(V v) { return sz(v); }\n",
+      "a.cpp"
+    ).moreCode(
+      "struct V { int size(); };\ntemplate <typename U> auto sz(U u) -> decltype(u.size()) { return u.size(); }\n",
+      "b.cpp"
+    )
+
+    "be one method, written with its function parameters by position, which the call links to" in {
+      cpg.method.nameExact("sz").fullName.l shouldBe List("sz:decltype(@p0.size())(@T0)<template<typename>>")
+      cpg.call.nameExact("sz").callee.filename.l shouldBe List("b.cpp")
+    }
+  }
+
+  "Templates that differ in a dependent array bound, a dependent value argument or a function template argument" should {
+    val cpg = code("""
+        |template <typename T, unsigned short N> struct A {
+        |  int f(const A& o) { return 1; }
+        |  int f(const A<T, N + 1>& o) { return 2; }
+        |};
+        |template <unsigned N> int g(int (&a)[N]) { return 1; }
+        |template <unsigned N> int g(int (&a)[N + 1]) { return 2; }
+        |template <int I, typename P> int get(P p);
+        |template <typename T> auto h(T t) -> decltype(get<0>(t)) { return 0; }
+        |template <typename T> auto h(T t) -> decltype(get<1>(t)) { return 1; }
+        |""".stripMargin)
+
+    "be different methods, each written out" in {
+      cpg.method.nameExact("f", "g", "h").fullName.sorted.l shouldBe List(
+        "A.f:int(const A<T,(N+1)>&)",
+        "A.f:int(const A<T,N>&)",
+        "g:int(int(&)[(@T0+1)])<template<unsigned int>>",
+        "g:int(int(&)[@T0])<template<unsigned int>>",
+        "h:decltype(get<0>(@p0))(@T0)<template<typename>>",
+        "h:decltype(get<1>(@p0))(@T0)<template<typename>>"
+      )
+    }
+  }
+
+  "Members of a class template whose parameter types differ in a conditional template argument" should {
+    val cpg = code("""
+        |template <int N> struct Arr { int a[N]; };
+        |template <int N> struct B {
+        |  int f(Arr<(N > 1 ? 1 : 2)> a) { return 0; }
+        |  int f(Arr<(N > 2 ? 1 : 2)> a) { return 1; }
+        |  virtual int g(Arr<(N > 1 ? 1 : 2)> a) { return 0; }
+        |};
+        |template <int N> struct D : B<N> {};
+        |int use(D<3>* p, Arr<1> a) { return p->g(a); }
+        |""".stripMargin)
+
+    "be different methods, with the conditional written out, and a virtual call through a derived class links" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "B.f:int(Arr<(((N>1)?1:2))>)",
+        "B.f:int(Arr<(((N>2)?1:2))>)"
+      )
+      cpg.call.nameExact("g").callee.isExternal.l shouldBe List(false)
+    }
+  }
+
+  "A virtual call whose override is in a class derived from a class template instance" should {
+    val cpg = code("""
+        |template <typename T> struct Box { virtual int v(T t) { return 0; } virtual int w(T t) const; };
+        |struct D : Box<int> { int v(int t) override { return 1; } int w(int t) const override; };
+        |int D::w(int t) const { return 2; }
+        |int use(Box<int>* p) { return p->v(1) + p->w(2); }
+        |""".stripMargin)
+
+    "reach the override" in {
+      cpg.call.nameExact("v").callee.fullName.sorted.l shouldBe List("Box.v:int(T)", "D.v:int(int)")
+      cpg.call.nameExact("w").callee.fullName.sorted.l should contain("D.w:int(int)<const>")
     }
   }
 
@@ -729,10 +1001,10 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
 
     "be two methods each, a function template's own parameter written apart from any name" in {
       cpg.method.nameExact("f", "g").isExternal(false).fullName.sorted.l shouldBe List(
-        "S.f:int(@T0,T0)",
-        "S.f:int(T0,@T0)",
-        "g:int(@T0,T0)",
-        "g:int(T0,@T0)"
+        "S.f:int(@T0,T0)<template<typename>>",
+        "S.f:int(T0,@T0)<template<typename>>",
+        "g:int(@T0,T0)<template<typename>>",
+        "g:int(T0,@T0)<template<typename>>"
       )
       cpg.call.nameExact("f").l.sortBy(_.code).map(_.callee.lineNumber.l) shouldBe List(List(3), List(4))
     }
@@ -757,4 +1029,32 @@ class FunctionSignatureTests extends C2CpgSuite(fileSuffix = FileDefaults.CppExt
     }
   }
 
+  "Overloads on instances of a template with a pointer value, declared in one file and defined in another" should {
+    val header =
+      "namespace n { int g1, g2; }\nint g3;\ntemplate <int *P> struct Ptr {};\nint f(Ptr<&n::g1> p);\nint f(Ptr<&n::g2> p);\nint f(Ptr<&g3> p);\nint f(Ptr<nullptr> p);\nint k(Ptr<&g3> p);\n"
+    val cpg = code(header, "p.hpp")
+      .moreCode("#include \"p.hpp\"\nint use() { Ptr<&g3> q; return f(Ptr<&n::g1>()) + f(q) + k(q); }\n", "u.cpp")
+      .moreCode(
+        "#include \"p.hpp\"\nusing namespace n;\nint f(Ptr<&g1> p) { return 1; }\nint f(Ptr<&g3> p) { return 3; }\nint k(Ptr<&g3> p) { return 4; }\n",
+        "d.cpp"
+      )
+
+    "be named by the entities, and each call linked to its definition" in {
+      cpg.method.nameExact("f").fullName.sorted.l shouldBe List(
+        "f:int(Ptr<&g3>)",
+        "f:int(Ptr<&n.g1>)",
+        "f:int(Ptr<&n.g2>)",
+        "f:int(Ptr<nullptr>)"
+      )
+      cpg.call
+        .nameExact("f", "k")
+        .l
+        .sortBy(_.code)
+        .map(call => call.code -> call.callee.map(_.filename).l) shouldBe List(
+        "f(Ptr<&n::g1>())" -> List("d.cpp"),
+        "f(q)"             -> List("d.cpp"),
+        "k(q)"             -> List("d.cpp")
+      )
+    }
+  }
 }

@@ -313,8 +313,7 @@ trait AstForPrimitivesCreator { this: AstCreator =>
         val fullName = if (function.isExternC) {
           StringUtils.normalizeSpace(name)
         } else {
-          val fullNameNoSig = StringUtils.normalizeSpace(function.getQualifiedName.mkString("."))
-          s"$fullNameNoSig:$signature"
+          s"${functionQualifiedName(function)}:$signature"
         }
         val functionType = cleanType(safeGetType(function.getType))
         Ast(methodRefNode(qualId, name, fullName, registerType(functionType)))

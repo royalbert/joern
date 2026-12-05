@@ -43,8 +43,15 @@ object FunctionDeclNodePass {
 
 }
 
-class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo], config: Config)
-    extends CpgPass(cpg) {
+class FunctionDeclNodePass private[c2cpg] (
+  cpg: Cpg,
+  methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo],
+  config: Config,
+  overrideSignatures: Seq[(String, String)]
+) extends CpgPass(cpg) {
+
+  def this(cpg: Cpg, methodDeclarations: Map[String, FunctionDeclNodePass.MethodInfo], config: Config) =
+    this(cpg, methodDeclarations, config, Seq.empty)
 
   import FunctionDeclNodePass.*
 
@@ -53,20 +60,48 @@ class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDec
   override def run(dstGraph: DiffGraphBuilder): Unit = {
     stubMethods(dstGraph)
     createMissingCppBindings(dstGraph)
+    createOverrideBindings(dstGraph)
     createMissingCppMethodAstEdges(dstGraph)
   }
 
-  private def nameAndSignature(method: Method): String = s".${method.name}:${method.signature}"
+  /** The full name of the type a C++ method's full name puts it in: `T` for `T.name:signature`, and for an explicit
+    * specialization of a member function template, `T.name<arguments>:signature`.
+    */
+  private def ownerFullName(method: Method): Option[String] = {
+    val signatureSuffix = s":${method.signature}"
+    val nameSuffix      = s".${method.name}"
+    Option
+      .when(method.signature.nonEmpty && method.fullName.endsWith(signatureSuffix)) {
+        method.fullName.stripSuffix(signatureSuffix)
+      }
+      .flatMap { qualifiedName =>
+        Seq(qualifiedName, withoutTrailingTemplateArguments(qualifiedName)).find(_.endsWith(nameSuffix))
+      }
+      .map(_.stripSuffix(nameSuffix))
+  }
+
+  private def withoutTrailingTemplateArguments(name: String): String = {
+    if (!name.endsWith(">")) name
+    else {
+      val opening = name.indices.reverse
+        .scanLeft((0, -1)) { case ((nesting, _), index) =>
+          name(index) match {
+            case '>' => (nesting + 1, index)
+            case '<' => (nesting - 1, index)
+            case _   => (nesting, index)
+          }
+        }
+        .collectFirst { case (0, index) if index >= 0 => index }
+      opening.map(name.substring(0, _)).getOrElse(name)
+    }
+  }
 
   private def parentTypeDeclForMethod(method: Method): Option[TypeDecl] = {
-    val typeDeclFullName = method.fullName.substring(0, method.fullName.indexOf(nameAndSignature(method)))
-    cpg.typeDecl.fullNameExact(typeDeclFullName).headOption
+    ownerFullName(method).flatMap(typeDeclFullName => cpg.typeDecl.fullNameExact(typeDeclFullName).headOption)
   }
 
   private def isCppMethod(method: Method): Boolean = {
-    !method.name.startsWith(io.joern.x2cpg.Defines.ClosurePrefix) &&
-    method.signature.nonEmpty &&
-    method.fullName.endsWith(nameAndSignature(method))
+    !method.name.startsWith(io.joern.x2cpg.Defines.ClosurePrefix) && ownerFullName(method).isDefined
   }
 
   private def createMissingCppMethodAstEdges(dstGraph: DiffGraphBuilder): Unit = {
@@ -94,6 +129,24 @@ class FunctionDeclNodePass(cpg: Cpg, methodDeclarations: Map[String, FunctionDec
     } {
       // create new binding at proper typeDecl
       val functionBinding = NewBinding().name(method.name).methodFullName(method.fullName).signature(method.signature)
+      dstGraph.addNode(functionBinding)
+      dstGraph.addEdge(parentTypeDecl, functionBinding, EdgeTypes.BINDS)
+      dstGraph.addEdge(functionBinding, method, EdgeTypes.REF)
+    }
+  }
+
+  /** A binding, in an override's class, under the signature of the member of a class template instance it overrides
+    * (`v` and `int(T)` for `D.v:int(int)` in `struct D : Box<int>`), through which a virtual call named by that member
+    * finds the override.
+    */
+  private def createOverrideBindings(dstGraph: DiffGraphBuilder): Unit = {
+    for {
+      (fullName, signature) <- overrideSignatures
+      method                <- cpg.method.fullNameExact(fullName).isExternal(false).headOption
+      parentTypeDecl        <- parentTypeDeclForMethod(method)
+      if !parentTypeDecl.bindsOut.exists(binding => binding.name == method.name && binding.signature == signature)
+    } {
+      val functionBinding = NewBinding().name(method.name).methodFullName(method.fullName).signature(signature)
       dstGraph.addNode(functionBinding)
       dstGraph.addEdge(parentTypeDecl, functionBinding, EdgeTypes.BINDS)
       dstGraph.addEdge(functionBinding, method, EdgeTypes.REF)

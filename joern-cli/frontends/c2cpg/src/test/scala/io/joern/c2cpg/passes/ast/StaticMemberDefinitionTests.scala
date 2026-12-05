@@ -113,8 +113,8 @@ class StaticMemberDefinitionTests extends C2CpgSuite {
         "Geom.<clinit>:Geom()<duplicate>0",
         "Geom.<enum>0.<clinit>:Geom.<enum>0()",
         "Geom.<enum>1.<clinit>:Geom.<enum>1()",
-        "Geom.init:void()",
-        "Geom.init<duplicate>0:void()"
+        "Geom<S,1>.init:void()",
+        "Geom<S,2>.init:void()"
       )
     }
   }
