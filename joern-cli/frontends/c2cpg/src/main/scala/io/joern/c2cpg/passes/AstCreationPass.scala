@@ -36,7 +36,10 @@ object AstCreationPass {
     usedTypes: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty,
     methodDeclarations: mutable.LinkedHashMap[String, FunctionDeclNodePass.MethodInfo] = mutable.LinkedHashMap.empty,
     methodDefinitions: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty,
-    headerIncludes: mutable.LinkedHashMap[String, HeaderFileParserLanguage] = mutable.LinkedHashMap.empty
+    headerIncludes: mutable.LinkedHashMap[String, HeaderFileParserLanguage] = mutable.LinkedHashMap.empty,
+    private[c2cpg] val aliasTargets: mutable.LinkedHashMap[FullNameUniquenessPass.TypeDeclPlace, List[
+      FullNameUniquenessPass.AliasTarget
+    ]] = mutable.LinkedHashMap.empty
   ) {
 
     /** Each method's full name, with the signature of an overridden method it is bound under besides its own. */
@@ -57,6 +60,13 @@ object AstCreationPass {
 
     private[c2cpg] def registerOverrideSignature(fullName: String, signature: String): Unit =
       overrideSignatures.add(fullName -> signature)
+
+    private[c2cpg] def registerAliasTarget(
+      typeDecl: FullNameUniquenessPass.TypeDeclPlace,
+      targets: List[FullNameUniquenessPass.AliasTarget]
+    ): Unit = {
+      aliasTargets.getOrElseUpdate(typeDecl, targets)
+    }
 
     /** Updates the parser language information for a header file.
       *
@@ -87,6 +97,7 @@ object AstCreationPass {
       virtualBases ++= other.virtualBases
       overrideSignatures ++= other.overrideSignatures
       other.headerIncludes.foreach { case (path, lang) => updateHeaderFileParserLanguage(path, lang) }
+      other.aliasTargets.foreach { case (typeDecl, target) => aliasTargets.getOrElseUpdate(typeDecl, target) }
     }
   }
 
@@ -127,6 +138,10 @@ class AstCreationPass(
   def headerIncludes(): Map[String, HeaderFileParserLanguage] = _finalAccumulator.headerIncludes.toMap
 
   private[c2cpg] def overrideSignatures(): Seq[(String, String)] = _finalAccumulator.overrideSignatures.toSeq
+
+  private[c2cpg] def aliasTargets()
+    : Map[FullNameUniquenessPass.TypeDeclPlace, List[FullNameUniquenessPass.AliasTarget]] =
+    _finalAccumulator.aliasTargets.toMap
 
   override def createAccumulator(): Accumulator = Accumulator()
 
