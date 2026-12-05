@@ -140,9 +140,9 @@ class CdtParser(config: Config, headerFileFinder: HeaderFileFinder, compilationD
   private val log          = new DefaultLogService
 
   private val opts: Int = {
+    // image locations tell which tokens of a macro expansion come from which macro argument (see `MacroHandler`)
     var flags =
-      ILanguage.OPTION_NO_IMAGE_LOCATIONS | // performance optimization, allows the parser not to create image-locations
-        ILanguage.OPTION_SKIP_TRIVIAL_EXPRESSIONS_IN_AGGREGATE_INITIALIZERS // performance optimization, skips trivial expressions in aggregate initializers
+      ILanguage.OPTION_SKIP_TRIVIAL_EXPRESSIONS_IN_AGGREGATE_INITIALIZERS // performance optimization, skips trivial expressions in aggregate initializers
     // instructs the parser to skip function and method bodies
     if (config.skipFunctionBodies) flags |= ILanguage.OPTION_SKIP_FUNCTION_BODIES
     // enables parsing of code behind disabled preprocessor defines

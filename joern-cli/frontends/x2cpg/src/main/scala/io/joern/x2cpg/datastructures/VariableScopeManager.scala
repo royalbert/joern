@@ -302,6 +302,16 @@ class VariableScopeManager {
     pendingReferences.prepend(PendingReference(variableName, referenceNode, tpe, evaluationStrategy, stack))
   }
 
+  /** Adds `referenceNode` as a reference that resolves like `originalReferenceNode`: to the same variable name, from
+    * the scope in which `originalReferenceNode` was added. Does nothing if `originalReferenceNode` is not a pending
+    * reference.
+    */
+  private[joern] def addVariableReferenceLike(originalReferenceNode: NewNode, referenceNode: NewNode): Unit = {
+    pendingReferences
+      .find(_.referenceNode == originalReferenceNode)
+      .foreach(original => pendingReferences.prepend(original.copy(referenceNode = referenceNode)))
+  }
+
   /** Updates the evaluation strategy of a variable reference.
     *
     * @param referenceNode

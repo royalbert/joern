@@ -494,10 +494,11 @@ trait AstForExpressionsCreator { this: AstCreator =>
   private def astForTypeIdExpression(typeId: IASTTypeIdExpression): Ast = {
     operatorForTypeIdExpression(typeId.getOperator) match {
       case Some(name) =>
-        val call = callNode(typeId, code(typeId), name, name, DispatchTypes.STATIC_DISPATCH, None, Some(Defines.Any))
-        val tpe  = registerType(typeFor(typeId.getTypeId.getDeclSpecifier))
-        val arg  = Ast(typeRefNode(typeId.getTypeId, code(typeId.getTypeId), tpe))
-        callAst(call, List(arg))
+        val call    = callNode(typeId, code(typeId), name, name, DispatchTypes.STATIC_DISPATCH, None, Some(Defines.Any))
+        val tpe     = registerType(typeFor(typeId.getTypeId.getDeclSpecifier))
+        val typeRef = typeRefNode(typeId.getTypeId, code(typeId.getTypeId), tpe)
+        registerMacroTypeId(typeId.getTypeId, typeRef)
+        callAst(call, List(Ast(typeRef)))
       case None => notHandledYet(typeId)
     }
   }
@@ -547,7 +548,8 @@ trait AstForExpressionsCreator { this: AstCreator =>
     )
     val expr         = astForExpression(castExpression.getOperand)
     val typeRefNode_ = typeRefNode(castExpression.getTypeId, code(castExpression.getTypeId), tpe)
-    val arg          = Ast(typeRefNode_)
+    registerMacroTypeId(castExpression.getTypeId, typeRefNode_)
+    val arg = Ast(typeRefNode_)
     callAst(cpgCastExpression, List(arg, expr))
   }
 
@@ -706,9 +708,10 @@ trait AstForExpressionsCreator { this: AstCreator =>
     val tpe               = typeFor(typeIdInit.getTypeId.getDeclSpecifier)
     val cpgCastExpression =
       callNode(typeIdInit, code(typeIdInit), op, op, DispatchTypes.STATIC_DISPATCH, None, Some(registerType(tpe)))
-    val typeRefAst = Ast(typeRefNode(typeIdInit.getTypeId, code(typeIdInit.getTypeId), tpe))
-    val expr       = astForNode(typeIdInit.getInitializer)
-    callAst(cpgCastExpression, List(typeRefAst, expr))
+    val typeRef = typeRefNode(typeIdInit.getTypeId, code(typeIdInit.getTypeId), tpe)
+    registerMacroTypeId(typeIdInit.getTypeId, typeRef)
+    val expr = astForNode(typeIdInit.getInitializer)
+    callAst(cpgCastExpression, List(Ast(typeRef), expr))
   }
 
   private def astForConstructorExpression(constructorExpression: ICPPASTSimpleTypeConstructorExpression): Ast = {

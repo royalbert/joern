@@ -459,6 +459,175 @@ class MacroHandlingTests extends C2CpgSuite {
       }
     }
   }
+
+  /** The code of each macro call, with the codes of its arguments by argument index. */
+  private def macroCallArguments(cpg: io.shiftleft.codepropertygraph.generated.Cpg): List[(String, List[String])] = {
+    cpg.call
+      .dispatchTypeExact(DispatchTypes.INLINED)
+      .sortBy(call => (call.lineNumber, call.columnNumber))
+      .map(call => call.code -> call.argument.sortBy(_.argumentIndex).map(arg => s"${arg.argumentIndex}:${arg.code}").l)
+      .l
+  }
+
+  "MacroHandlingTests14" should {
+    val cpg = code("""
+        |#define ID(x) (x)
+        |#define ADD(a, b) ((a) + (b))
+        |#define WR(r, v) (*(volatile int *)(r) = (v))
+        |#define STR(x) #x
+        |#define CAT(a, b) a##b
+        |#define CHECK(x) ((x) ? 0 : fail(#x))
+        |#define FIRST(a, b) (a)
+        |int g;
+        |int foo(int, int);
+        |int fail(const char *);
+        |void puts(const char *);
+        |int f(int p, int q) {
+        |  int pq = 0;
+        |  WR(0x10, p + 1);
+        |  ADD(foo(p, q), 1);
+        |  ID(p ? q : 1);
+        |  ID(sizeof(int));
+        |  ID((p));
+        |  ID(g);
+        |  puts(ID("a b"));
+        |  puts(STR(p + q));
+        |  CAT(p, q);
+        |  CHECK(p > q);
+        |  FIRST(p, q + 1);
+        |  return ID(p * 2) + 1;
+        |}
+        |""".stripMargin)
+
+    "have a node for each argument that the expansion has as an expression, however it is written" in {
+      macroCallArguments(cpg) shouldBe List(
+        "WR(0x10, p + 1)"   -> List("1:0x10", "2:p + 1"),
+        "ADD(foo(p, q), 1)" -> List("1:foo(p, q)", "2:1"),
+        "ID(p ? q : 1)"     -> List("1:p ? q : 1"),
+        "ID(sizeof(int))"   -> List("1:sizeof (int)"),
+        "ID((p))"           -> List("1:p"),
+        "ID(g)"             -> List(s"1:${Defines.GlobalTag} g"),
+        "ID(\"a b\")"       -> List("1:\"a b\""),
+        "STR(p + q)"        -> List(),
+        "CAT(p, q)"         -> List(),
+        "CHECK(p > q)"      -> List("1:p > q"),
+        "FIRST(p, q + 1)"   -> List("1:p"),
+        "ID(p * 2)"         -> List("1:p * 2")
+      )
+    }
+
+    "refer from each identifier in an argument to the variable it names" in {
+      val List(macroCall) = cpg.call.codeExact("WR(0x10, p + 1)").l
+      val List(p)         = macroCall.argument(2).ast.isIdentifier.l
+      p.refsTo.l shouldBe cpg.method.nameExact("f").parameter.nameExact("p").l
+      cpg.call
+        .dispatchTypeExact(DispatchTypes.INLINED)
+        .argument
+        .ast
+        .isIdentifier
+        .filter(_.refsTo.isEmpty)
+        .code
+        .l shouldBe List()
+    }
+  }
+
+  "MacroHandlingTests15" should {
+    val cpg = code("""
+        |#define MAX(a, b) ((a) > (b) ? (a) : (b))
+        |#define LOG(fmt, ...) printf(fmt, __VA_ARGS__)
+        |#define LOG0(...) printf(__VA_ARGS__)
+        |#define NONE() 0
+        |#define ONE(x) 1
+        |#define K 5
+        |#define BASE 0x1000
+        |#define ID(x) (x)
+        |#define ADD(a, b) ((a) + (b))
+        |#define WR(r, v) (*(volatile int *)(BASE + (r)) = (v))
+        |#define SECOND(a, b) (b)
+        |int printf(const char *, ...);
+        |int f(int p, int q, int r) {
+        |  ID(K);
+        |  ID(p + K);
+        |  ID(ADD(p, q));
+        |  WR(K, p);
+        |  SECOND(, q);
+        |  MAX(MAX(p, q), r);
+        |  LOG("%d %d", p, q + 1);
+        |  LOG0("x");
+        |  NONE();
+        |  ONE();
+        |  return 0;
+        |}
+        |""".stripMargin)
+
+    "have a node for each argument of a variadic macro and for an argument that uses the same macro" in {
+      macroCallArguments(cpg) shouldBe List(
+        "ID(K)"                    -> List("1:5"),
+        "ID(p + K)"                -> List("1:p + 5"),
+        "ID(ADD(p, q))"            -> List("1:(p) + (q)"),
+        "WR(K, p)"                 -> List("1:5", "2:p"),
+        "SECOND(, q)"              -> List("2:q"),
+        "MAX(MAX(p, q), r)"        -> List("1:(p) > (q) ? (p) : (q)", "2:r"),
+        "LOG(\"%d %d\", p, q + 1)" -> List("1:\"%d %d\"", "2:p", "3:q + 1"),
+        "LOG0(\"x\")"              -> List("1:\"x\""),
+        "NONE()"                   -> List(),
+        "ONE()"                    -> List()
+      )
+    }
+
+    "give a macro as many parameters as it declares" in {
+      cpg.method.nameExact("MAX", "LOG", "LOG0", "NONE", "ONE").fullName.sorted.l shouldBe List(
+        "Test0.c:LOG0:ANY(1)",
+        "Test0.c:LOG:ANY(2)",
+        "Test0.c:MAX:ANY(2)",
+        "Test0.c:NONE:ANY(0)",
+        "Test0.c:ONE:ANY(1)"
+      )
+      cpg.method.nameExact("LOG").parameter.sortBy(_.index).isVariadic.l shouldBe List(false, true)
+    }
+  }
+
+  "MacroHandlingTests16" should {
+    val cpg = code("""
+        |#define BITS(t) (sizeof(t) * 8)
+        |#define AS(t, x) ((t)(x))
+        |#define FIRST(h) ((h)->first)
+        |#define NEXT(e) ((e)->next)
+        |#define FOREACH(v, h) for ((v) = FIRST(h); (v); (v) = NEXT(v))
+        |struct s { struct s *first; struct s *next; };
+        |int f(int p, int q, struct s *h) {
+        |  struct s *v, *w;
+        |  BITS(long);
+        |  BITS(struct s);
+        |  AS(unsigned char, p);
+        |  FOREACH(v, h)
+        |    if (p) {
+        |      FOREACH(w, h) q++;
+        |    }
+        |  FOREACH(v, h)
+        |    if (p) {
+        |      int k;
+        |      FOREACH(w, h) break;
+        |      if (!w) q++;
+        |    }
+        |  return 0;
+        |}
+        |""".stripMargin)
+
+    "have a node for an argument that is a type and for the arguments of a macro around a macro" in {
+      macroCallArguments(cpg) shouldBe List(
+        "BITS(long)"           -> List("1:long"),
+        "BITS(struct s)"       -> List("1:s"),
+        "AS(unsigned char, p)" -> List("1:unsigned char", "2:p"),
+        "FOREACH(w, h) q++"    -> List("1:w", "2:h"),
+        "FOREACH(v, h)\n    if (p) {\n      int k;\n      FOREACH(w, h) break;\n      if (!w) q++;\n    }" -> List(
+          "1:v",
+          "2:h"
+        ),
+        "FOREACH(w, h) break" -> List("1:w", "2:h")
+      )
+    }
+  }
 }
 
 class CfgMacroTests extends DataFlowCodeToCpgSuite {
@@ -496,5 +665,23 @@ class CfgMacroTests extends DataFlowCodeToCpgSuite {
     val flows  = sink.reachableByFlows(source)
     flows.map(flowToResultPairs).toSetMutable shouldBe
       Set(List(("MP4_GET4BYTES(x)", 21), ("sink(x)", 22)))
+  }
+}
+
+class MacroArgumentFlowTests extends DataFlowCodeToCpgSuite {
+  private val cpg = code("""
+       |int source(void);
+       |#define WR(r, v) (*(volatile int *)(r) = (v))
+       |void f(void) {
+       |  int b = source();
+       |  WR(0x10, b + 1);
+       |}
+       |""".stripMargin)
+
+  "should find the flow into a macro argument that is an expression" in {
+    val sink   = cpg.call.nameExact("WR").argument(2).l
+    val source = cpg.call.nameExact("source").l
+    sink.reachableByFlows(source).map(flowToResultPairs).toSetMutable shouldBe
+      Set(List(("source()", 5), ("b = source()", 5), ("b + 1", 6)))
   }
 }
