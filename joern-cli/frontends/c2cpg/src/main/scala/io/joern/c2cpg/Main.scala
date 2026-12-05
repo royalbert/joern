@@ -1,12 +1,15 @@
 package io.joern.c2cpg
 
 import io.joern.c2cpg.Frontend.*
+import io.joern.c2cpg.parser.DataModel
 import io.joern.x2cpg.{SourceFiles, X2CpgConfig, X2CpgMain}
 import scopt.OParser
 
 final case class Config(
   includePaths: Seq[String] = Seq.empty,
   defines: Set[String] = Set.empty,
+  undefines: Set[String] = Set.empty,
+  dataModel: DataModel = DataModel.LP64,
   includeComments: Boolean = false,
   logProblems: Boolean = false,
   logPreprocessor: Boolean = false,
@@ -27,6 +30,15 @@ final case class Config(
 
   def withDefines(defines: Set[String]): Config = {
     this.copy(defines = defines)
+  }
+
+  /** Names that c2cpg does not predefine, and that a `--define` does not define either, like `-U` for GCC. */
+  def withUndefines(undefines: Set[String]): Config = {
+    this.copy(undefines = undefines)
+  }
+
+  def withDataModel(dataModel: DataModel): Config = {
+    this.copy(dataModel = dataModel)
   }
 
   def withIncludeComments(value: Boolean): Config = {
@@ -105,6 +117,19 @@ object Frontend {
         .unbounded()
         .text("define a name")
         .action((d, c) => c.withDefines(c.defines + d)),
+      opt[String]("undefine")
+        .unbounded()
+        .text("do not define a name, even one c2cpg predefines (e.g., `__LP64__`)")
+        .action((name, config) => config.withUndefines(config.undefines + name)),
+      opt[String]("data-model")
+        .text(
+          "the target's data model, which the predefined type, size and limit macros follow: lp64 (the default), ilp32 or llp64"
+        )
+        .validate(name =>
+          if (DataModel.fromName(name).isDefined) success
+          else failure(s"unknown data model '$name' (lp64, ilp32, llp64)")
+        )
+        .action((name, config) => config.withDataModel(DataModel.fromName(name).getOrElse(DataModel.LP64))),
       opt[String]("compilation-database")
         .text("""enables the processing of compilation database files (e.g., compile_commands.json).
             | This allows to automatically extract compiler options, source files, and other build information from the specified database

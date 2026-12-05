@@ -28,18 +28,20 @@ object ParserConfig {
       cmd.compiledFile() -> cmd.includes()
     }.toMap
     val defaultDefines =
-      DefaultDefines.MSVC_INTEGER_TYPES ++ DefaultDefines.ALIGNMENT_SPECIFIER ++ DefaultDefines.C11_KEYWORDS
+      DefaultDefines.MSVC_INTEGER_TYPES ++ DefaultDefines.ALIGNMENT_SPECIFIER ++ DefaultDefines.C11_KEYWORDS ++
+        DataModel.dataModelMacros(config.dataModel) ++ DefaultDefines.HOSTED_ENVIRONMENT
     // User defines take precedence over these defaults but not over the calling conventions (as before).
-    val definedSymbols = defaultDefines ++ DefaultDefines.STANDARD_TYPE_MACROS ++ config.defines.map { define =>
-      if (define.contains("=")) {
-        // Only the first `=` separates name from value: a value may itself contain `=`, or be empty.
-        val split = define.split("=", 2)
-        split.head -> split(1)
-      } else {
-        // Like `-DNAME` for GCC and Clang, which is equivalent to `-DNAME=1`.
-        define -> "1"
-      }
-    }.toMap ++ DefaultDefines.DEFAULT_CALL_CONVENTIONS
+    val definedSymbols = defaultDefines ++ DataModel.standardTypeMacros(config.dataModel) ++ config.defines.map {
+      define =>
+        if (define.contains("=")) {
+          // Only the first `=` separates name from value: a value may itself contain `=`, or be empty.
+          val split = define.split("=", 2)
+          split.head -> split(1)
+        } else {
+          // Like `-DNAME` for GCC and Clang, which is equivalent to `-DNAME=1`.
+          define -> "1"
+        }
+    }.toMap ++ DefaultDefines.DEFAULT_CALL_CONVENTIONS -- config.undefines
     ParserConfig(
       mutable.LinkedHashSet.from(config.includePaths.map(Paths.get(_).toAbsolutePath)),
       IncludeAutoDiscovery.discoverIncludePathsC(config),
