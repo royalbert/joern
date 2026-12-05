@@ -14,7 +14,6 @@ import io.joern.x2cpg.report.{Category, Problem, ScanReport, Severity}
 import io.joern.x2cpg.utils.TimeUtils
 import io.shiftleft.codepropertygraph.generated.Cpg
 import io.shiftleft.passes.ForkJoinParallelCpgPassWithAccumulator
-import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.gnu.cpp.GPPLanguage
 import org.eclipse.cdt.core.model.ILanguage
 import org.slf4j.{Logger, LoggerFactory}
@@ -155,7 +154,7 @@ class AstCreationPass(
     compilationDatabase match {
       case Some(db) =>
         val files         = db.commands.map(_.compiledFile()).toList
-        val filteredFiles = files.filter(f => fileExtensions.exists(StringUtils.endsWithIgnoreCase(f, _)))
+        val filteredFiles = files.filter(file => fileExtensions.exists(FileDefaults.hasExtension(file, _)))
         SourceFiles
           .filterFiles(
             filteredFiles,

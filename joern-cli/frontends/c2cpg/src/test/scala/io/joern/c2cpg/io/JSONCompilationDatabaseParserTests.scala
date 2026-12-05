@@ -171,4 +171,38 @@ class JSONCompilationDatabaseParserTests extends AnyWordSpec with Matchers {
       }
     }
   }
+
+  "A compilation database entry whose C++ suffix is spelled in another case" should {
+    "be parsed as C++, as `x.Cpp`" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        Files.writeString(dir / "x.Cpp", "class A {\n  void b();\n};\nvoid A::b() {}\n")
+        val db = dir / "compile_commands.json"
+        Files.writeString(
+          db,
+          s"""[ { "directory": "${dir.toString}", "arguments": ["cl", "/c", "x.Cpp"], "file": "x.Cpp" } ]"""
+            .replace("\\", "\\\\")
+        )
+        val config = Config().withInputPath(dir.toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        cpg.method.nameExact("b").fullName.l shouldBe List("A.b:void()")
+      }
+    }
+  }
+
+  "A compilation database listing a `.H` and a `.h` header" should {
+    "parse each once" in {
+      FileUtil.usingTemporaryDirectory("c2cpgJSONCompilationDatabaseParserTests") { dir =>
+        Files.writeString(dir / "x.H", "class X {\n  int x() { return 1; }\n};\n")
+        Files.writeString(dir / "y.h", "int y(void) { return 2; }\n")
+        val db      = dir / "compile_commands.json"
+        val entries = Seq("x.H", "y.h").map { name =>
+          s"""{ "directory": "${dir.toString}", "arguments": ["cc", "-c", "$name"], "file": "$name" }"""
+        }
+        Files.writeString(db, entries.mkString("[ ", ",\n", " ]").replace("\\", "\\\\"))
+        val config = Config().withInputPath(dir.toString).withCompilationDatabase(db.toString)
+        val cpg    = new C2Cpg().createCpg(config).get
+        cpg.method.name("x|y").fullName.sorted.l shouldBe List("X.x:int()", "y")
+      }
+    }
+  }
 }
