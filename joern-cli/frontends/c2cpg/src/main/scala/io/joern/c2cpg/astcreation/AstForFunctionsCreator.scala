@@ -12,6 +12,7 @@ import org.eclipse.cdt.core.dom.ast.cpp.ICPPASTLambdaExpression.CaptureDefault
 import org.eclipse.cdt.core.dom.ast.gnu.c.ICASTKnRFunctionDeclarator
 import org.eclipse.cdt.internal.core.dom.parser.c.{CASTFunctionDeclarator, CASTParameterDeclaration, CVariable}
 import org.eclipse.cdt.internal.core.dom.parser.cpp.*
+import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.CPPVisitor
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
@@ -541,7 +542,8 @@ trait AstForFunctionsCreator { this: AstCreator =>
   /** [dcl.fct]: an ellipsis is not a parameter-declaration and has no type of its own. It is modelled as a parameter
     * node all the same, so that `isVariadic` and variadic argument absorption have something to find. It may stand
     * alone, as in `int f(...)`, where no preceding parameter exists to take an index, an evaluation strategy or a
-    * position from; the implicit `this` of a member function does not count as one.
+    * position from; the implicit `this` of a member function does not count as one. The arguments an ellipsis absorbs
+    * are received by value, and those a parameter pack absorbs as the pack is declared.
     */
   private def ellipsisParameter(
     index: Int,
@@ -574,7 +576,8 @@ trait AstForFunctionsCreator { this: AstCreator =>
     precedingParam match {
       case Some(param) =>
         param.isVariadic = false
-        Seq(ellipsisParameter(param.index + 1, param.evaluationStrategy, param.lineNumber, param.columnNumber))
+        val evaluationStrategy = if (isVariadic(func)) EvaluationStrategies.BY_VALUE else param.evaluationStrategy
+        Seq(ellipsisParameter(param.index + 1, evaluationStrategy, param.lineNumber, param.columnNumber))
       case None if isVariadic(func) =>
         Seq(ellipsisParameter(1, EvaluationStrategies.BY_VALUE, line(func), column(func)))
       case None => Seq.empty
@@ -594,7 +597,8 @@ trait AstForFunctionsCreator { this: AstCreator =>
     precedingParam match {
       case Some(param) =>
         param.isVariadic = false
-        Seq(ellipsisParameter(param.index + 1, param.evaluationStrategy, param.lineNumber, param.columnNumber))
+        val evaluationStrategy = if (isVariadic(func)) EvaluationStrategies.BY_VALUE else param.evaluationStrategy
+        Seq(ellipsisParameter(param.index + 1, evaluationStrategy, param.lineNumber, param.columnNumber))
       case None if isVariadic(func) =>
         Seq(ellipsisParameter(1, EvaluationStrategies.BY_VALUE, line(func), column(func)))
       case None => Seq.empty
@@ -651,15 +655,53 @@ trait AstForFunctionsCreator { this: AstCreator =>
     }
   }
 
+  /** `BY_REFERENCE` for a reference parameter, such as `int &`, `const int &`, `int &&`, `auto &`, a typedef of one or
+    * a pack of them, and `BY_VALUE` for every other parameter, pointers included: whether a callee can change what its
+    * caller sees through a parameter it receives by value is decided from the parameter's type and the callee's access
+    * paths.
+    */
+  private def parameterEvaluationStrategy(parameter: CPPASTParameterDeclaration): String = {
+    @tailrec
+    def isReference(tpe: IType, steps: Int): Boolean = tpe match {
+      case _: ICPPReferenceType                   => true
+      case pack: ICPPParameterPackType            => isReference(pack.getType, steps)
+      case typedef: ITypedef if steps > 0         => isReference(typedef.getType, steps - 1)
+      case qualified: IQualifierType if steps > 0 => isReference(qualified.getType, steps - 1)
+      case _                                      => false
+    }
+    // Whether the declarator itself makes the type a reference: the operators nearest the name apply last, so a nested
+    // declarator that adds any decides, then an array or function suffix, then the last pointer operator. CDT gives no
+    // reference type for a placeholder, as in C++20's `auto &x`.
+    def declaresReference(declarator: IASTDeclarator): Option[Boolean] =
+      Option(declarator.getNestedDeclarator).flatMap(declaresReference).orElse {
+        declarator match {
+          case _: IASTFunctionDeclarator                                      => Some(false)
+          case array: IASTArrayDeclarator if array.getArrayModifiers.nonEmpty => Some(false)
+          case _ => declarator.getPointerOperators.lastOption.map(_.isInstanceOf[ICPPASTReferenceOperator])
+        }
+      }
+    val tpe = Try(CPPVisitor.createType(parameter.getDeclarator)).toOption.flatMap(Option(_))
+    // 16 bounds the typedefs followed
+    if (tpe.exists(isReference(_, 16)) || declaresReference(parameter.getDeclarator).contains(true))
+      EvaluationStrategies.BY_REFERENCE
+    else EvaluationStrategies.BY_VALUE
+  }
+
   private def parameterNodeInfo(parameter: IASTNode, paramIndex: Int): FunctionDeclNodePass.ParameterInfo = {
-    val (name, codeString, tpe, variadic) = parameter match {
+    val (name, codeString, tpe, variadic, evaluationStrategy) = parameter match {
       case p: CASTParameterDeclaration =>
-        (shortName(p.getDeclarator), code(p), typeForDeclSpecifier(p.getDeclSpecifier), false)
+        (
+          shortName(p.getDeclarator),
+          code(p),
+          typeForDeclSpecifier(p.getDeclSpecifier),
+          false,
+          EvaluationStrategies.BY_VALUE
+        )
       case p: CPPASTParameterDeclaration =>
         val paramName  = shortName(p.getDeclarator)
         val tpe        = typeForDeclSpecifier(p.getDeclSpecifier)
         val isVariadic = paramIsVariadic(p) || paramIsPackExpansion(p)
-        (paramName, code(p), tpe, isVariadic)
+        (paramName, code(p), tpe, isVariadic, parameterEvaluationStrategy(p))
       case s: IASTSimpleDeclaration =>
         (
           s.getDeclarators.headOption
@@ -667,17 +709,18 @@ trait AstForFunctionsCreator { this: AstCreator =>
             .getOrElse(scopeLocalUniqueName("param")),
           code(s),
           typeForDeclSpecifier(s),
-          false
+          false,
+          EvaluationStrategies.BY_VALUE
         )
       case other =>
-        (code(other), code(other), typeForDeclSpecifier(other), false)
+        (code(other), code(other), typeForDeclSpecifier(other), false, EvaluationStrategies.BY_VALUE)
     }
     new FunctionDeclNodePass.ParameterInfo(
       name,
       codeString,
       paramIndex,
       variadic,
-      EvaluationStrategies.BY_VALUE,
+      evaluationStrategy,
       lineNumber = line(parameter),
       columnNumber = column(parameter),
       typeFullName = registerType(tpe)
