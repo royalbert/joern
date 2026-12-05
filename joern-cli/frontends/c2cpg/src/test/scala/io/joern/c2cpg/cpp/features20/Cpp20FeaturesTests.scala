@@ -153,7 +153,7 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
       // we can't express concepts withing the CPG but parsing constructs using them should not be hindered
       // sadly, at some places (e.g., for parameters) it fails parsing
       cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List(
-        "add:T(T,T)",
+        "add:ANY(T,T)",
         "f1:void(T)<template<my_concept>>",
         "f2:void(T)",
         "f3:void(T)",
@@ -163,7 +163,7 @@ class Cpp20FeaturesTests extends AstC2CpgSuite(fileSuffix = FileDefaults.CppExt)
       )
       pendingUntilFixed {
         cpg.method.nameNot("<global>").fullName.sorted.l shouldBe List(
-          "add:T(T,T)",
+          "add:ANY(T,T)",
           "f1:void(T)",
           "f2:void(T)",
           "f3:void(T)",

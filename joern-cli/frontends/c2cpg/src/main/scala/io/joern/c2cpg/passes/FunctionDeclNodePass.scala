@@ -153,27 +153,68 @@ class FunctionDeclNodePass private[c2cpg] (
     }
   }
 
+  /** The internal C++ methods by the part of their full name before the signature. */
+  private lazy val methodsByQualifiedName: Map[String, List[Method]] =
+    cpg.method.isExternal(false).l.filter(isCppMethodName).groupBy(qualifiedPart)
+
+  private def isCppMethodName(method: Method): Boolean =
+    method.signature.nonEmpty && method.fullName.endsWith(s":${method.signature}")
+
+  private def qualifiedPart(method: Method): String = method.fullName.stripSuffix(s":${method.signature}")
+
+  /** The one definition a declaration of a non-template C++ function is, where the declaration's return type is deduced
+    * and its unit cannot see it (`auto mk();` reads `mk:ANY()`): a non-template function is identified by its qualified
+    * name and parameter types ([defns.signature]), so a definition with that name and those parameters (`mk:int()`) is
+    * this function. `None` where no definition, or more than one, matches.
+    */
+  private def definitionOfDeducedReturn(fullName: String, methodNodeInfo: MethodInfo): Option[Method] = {
+    val signature        = methodNodeInfo.signature
+    val deducedPrefix    = s"${Defines.Any}("
+    val isTemplate       = signature.contains("<template<")
+    val isCppDeclaration = signature.nonEmpty && fullName.endsWith(s":$signature")
+    if (!signature.startsWith(deducedPrefix) || isTemplate || !isCppDeclaration) None
+    else {
+      val parameters = signature.stripPrefix(Defines.Any)
+      val candidates = methodsByQualifiedName.getOrElse(fullName.stripSuffix(s":$signature"), Nil).filter { method =>
+        method.signature.endsWith(parameters) && method.signature.length > parameters.length &&
+        !method.signature.startsWith(deducedPrefix)
+      }
+      candidates match {
+        case List(definition) => Some(definition)
+        case _                => None
+      }
+    }
+  }
+
   private def stubMethods(dstGraph: DiffGraphBuilder): Unit = {
-    methodDeclarations.foreach { case (fullName, methodNodeInfo) =>
-      val methodNode_    = methodNode(fullName, methodNodeInfo)
-      val parameterNodes = methodNodeInfo.parameter.map(p => Ast(parameterInNode(p)))
-      val stubAst        =
-        methodStubAst(
+    methodDeclarations.foreach {
+      case (fullName, methodNodeInfo) if definitionOfDeducedReturn(fullName, methodNodeInfo).isDefined =>
+        // the declaration is that definition: its calls are named as the definition's METHOD
+        val definition = definitionOfDeducedReturn(fullName, methodNodeInfo).get
+        cpg.call.methodFullNameExact(fullName).foreach { call =>
+          dstGraph.setNodeProperty(call, PropertyNames.MethodFullName, definition.fullName)
+          dstGraph.setNodeProperty(call, PropertyNames.Signature, definition.signature)
+        }
+      case (fullName, methodNodeInfo) =>
+        val methodNode_    = methodNode(fullName, methodNodeInfo)
+        val parameterNodes = methodNodeInfo.parameter.map(parameter => Ast(parameterInNode(parameter)))
+        val stubAst        =
+          methodStubAst(
+            methodNode_,
+            parameterNodes,
+            methodReturnNode(methodNodeInfo.returnType, methodNodeInfo.lineNumber, methodNodeInfo.columnNumber),
+            methodNodeInfo.modifier.map(modifier => Ast(NewModifier().modifierType(modifier)))
+          )
+        val typeDeclAst = createFunctionTypeAndTypeDecl(
+          methodNodeInfo,
           methodNode_,
-          parameterNodes,
-          methodReturnNode(methodNodeInfo.returnType, methodNodeInfo.lineNumber, methodNodeInfo.columnNumber),
-          methodNodeInfo.modifier.map(m => Ast(NewModifier().modifierType(m)))
+          methodNodeInfo.name,
+          fullName,
+          methodNodeInfo.signature,
+          dstGraph
         )
-      val typeDeclAst = createFunctionTypeAndTypeDecl(
-        methodNodeInfo,
-        methodNode_,
-        methodNodeInfo.name,
-        fullName,
-        methodNodeInfo.signature,
-        dstGraph
-      )
-      Ast.storeInDiffGraph(stubAst, dstGraph)
-      Ast.storeInDiffGraph(typeDeclAst, dstGraph)
+        Ast.storeInDiffGraph(stubAst, dstGraph)
+        Ast.storeInDiffGraph(typeDeclAst, dstGraph)
     }
   }
 

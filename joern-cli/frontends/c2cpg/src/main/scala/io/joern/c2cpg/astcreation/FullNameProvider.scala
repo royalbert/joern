@@ -9,7 +9,7 @@ import org.eclipse.cdt.core.dom.ast.cpp.*
 import org.eclipse.cdt.internal.core.dom.parser.ASTQueries
 import org.eclipse.cdt.internal.core.dom.parser.c.{CASTFunctionDeclarator, CVariable}
 import org.eclipse.cdt.internal.core.dom.parser.cpp.*
-import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{EvalBinding, SemanticUtil}
+import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.{CPPVisitor, EvalBinding, SemanticUtil}
 import org.eclipse.cdt.internal.core.model.ASTStringUtil
 
 import scala.annotation.tailrec
@@ -257,7 +257,7 @@ trait FullNameProvider { this: AstCreator =>
   protected def signature(returnType: String, methodLike: MethodLike): String = {
     val qualifiers = qualifierSuffix(methodLike)
     val returnPart = signatureReturnType(methodLike).getOrElse(returnType)
-    val head       = functionBinding(methodLike).map(templateHeadSuffix).getOrElse("")
+    val head       = functionBinding(methodLike).map(templateHeadSuffix).getOrElse(declaredTemplateHead(methodLike))
     StringUtils.normalizeSpace(s"$returnPart${parameterListSignature(methodLike)}$qualifiers$head")
   }
 
@@ -278,10 +278,199 @@ trait FullNameProvider { this: AstCreator =>
     * signature returns `void`, for a template's deduced return type, and where CDT cannot name the type.
     */
   private def signatureReturnType(methodLike: MethodLike): Option[String] = {
-    functionBinding(methodLike).filterNot(_.isInstanceOf[ICPPConstructor]).flatMap {
-      case template: ICPPFunctionTemplate if hasDeducedReturnType(template) => None
-      case function => safeCdtCall(function.getType.getReturnType).flatMap(signatureTypeName)
+    functionBinding(methodLike)
+      .map(returnTypeOfBinding(methodLike, _))
+      .getOrElse(redefinitionReturnType(methodLike))
+  }
+
+  /** The type of a function definition that CDT reports as an invalid redefinition, as its own declarator gives it. CDT
+    * binds a function to its first definition in a unit and gives each further definition of it a problem binding
+    * (`CPPVisitor.createBinding`), as where a header defines an inline stub of a function that a source file defines
+    * again. Such a definition is named from its own declarator, its scope and its types, as the first one is from its
+    * binding, so that it gets the same name where it is the same function. It is not named as the first definition is,
+    * because CDT also reports as redefinitions functions that differ only in what its comparison leaves out (a vector
+    * type, a template head's constraint). `None` for any other function.
+    */
+  private def redefinitionType(methodLike: IASTNode): Option[ICPPFunctionType] = {
+    val declarator = methodLike match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+      case declarator: IASTFunctionDeclarator => Option(declarator)
+      case _                                  => None
     }
+    declarator
+      .filter(found => Option(ASTQueries.findInnermostDeclarator(found)).exists(inner => isRedefinition(inner.getName)))
+      .flatMap(found => safeCdtCall(CPPVisitor.createType(found)))
+      .collect { case tpe: ICPPFunctionType => tpe }
+  }
+
+  private def isRedefinition(name: IASTName): Boolean = safeGetBinding(name).exists {
+    case problem: IProblemBinding => problem.getID == IProblemBinding.SEMANTIC_INVALID_REDEFINITION
+    case _                        => false
+  }
+
+  /** The return type of a redefinition's signature, as its declarator gives it; `None` for a constructor, destructor or
+    * conversion function, which declares none, and where CDT cannot name the type.
+    */
+  private def redefinitionReturnType(methodLike: MethodLike): Option[String] = {
+    val specifier = methodLike match {
+      case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+      case declarator: IASTFunctionDeclarator =>
+        declarator.getParent match {
+          case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+          case simple: IASTSimpleDeclaration      => Option(simple.getDeclSpecifier)
+          case _                                  => None
+        }
+      case _ => None
+    }
+    val declaresNone = specifier.forall {
+      case simple: IASTSimpleDeclSpecifier => simple.getType == IASTSimpleDeclSpecifier.t_unspecified
+      case _                               => false
+    }
+    if (declaresNone) None
+    else redefinitionType(methodLike).flatMap(tpe => safeCdtCall(tpe.getReturnType)).flatMap(signatureTypeName)
+  }
+
+  private def returnTypeOfBinding(methodLike: MethodLike, binding: IFunction): Option[String] = {
+    Option(binding).filterNot(_.isInstanceOf[ICPPConstructor]).flatMap {
+      case template: ICPPFunctionTemplate if hasDeducedReturnType(template) => None
+      case _: ICPPMethod if isDestructor(methodLike)                        => None
+      case function                                                         =>
+        // a return CDT cannot resolve is `ANY` in every unit, as a call's signature writes it. A function template's
+        // return is part of its signature ([defns.signature.templ]), so one CDT cannot write is written as declared
+        safeCdtCall(function.getType.getReturnType).flatMap { returnType =>
+          signatureTypeName(returnType).orElse(function match {
+            case template: ICPPFunctionTemplate => declaredReturnTypeOf(template)
+            case _                              => Option.when(isUnresolvedType(returnType))(Defines.Any)
+          })
+        }
+    }
+  }
+
+  private def isDestructor(methodLike: IASTNode): Boolean =
+    methodDeclarator(methodLike).exists(declarator => shortName(declarator).startsWith("~"))
+
+  private def methodDeclarator(methodLike: IASTNode): Option[IASTFunctionDeclarator] = methodLike match {
+    case definition: IASTFunctionDefinition => Option(definition.getDeclarator)
+    case declarator: IASTFunctionDeclarator => Option(declarator)
+    case _                                  => None
+  }
+
+  /** The return of a function template as its first declaration writes it, as its signature writes a return CDT cannot
+    * write.
+    */
+  protected def declaredReturnTypeOf(function: IFunction): Option[String] = function match {
+    case internal: ICPPInternalBinding =>
+      val nodes = Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      nodes.iterator
+        .flatMap(node =>
+          Iterator.iterate(node)(_.getParent).takeWhile(_ != null).take(4).collectFirst {
+            case declarator: ICPPASTFunctionDeclarator => declarator
+          }
+        )
+        .nextOption()
+        .flatMap(declaredReturnType)
+    case _ => None
+  }
+
+  private def declaredReturnType(declarator: IASTFunctionDeclarator): Option[String] = {
+    val specifier = Option(ASTQueries.findOutermostDeclarator(declarator).getParent).collect {
+      case declaration: IASTSimpleDeclaration => declaration.getDeclSpecifier
+      case definition: IASTFunctionDefinition => definition.getDeclSpecifier
+    }
+    for {
+      spec <- specifier.filterNot {
+        case simple: IASTSimpleDeclSpecifier =>
+          simple.getType == IASTSimpleDeclSpecifier.t_auto || simple.getType == IASTSimpleDeclSpecifier.t_decltype_auto
+        case _ => false
+      }
+      text <- safeCdtCall(ASTStringUtil.getReturnTypeString(spec, declarator))
+      name <- declaredSignatureTypeName(text)
+    } yield name
+  }
+
+  /** The template head of a function template CDT gives no binding, as written (`<template<typename,enable_if<(N<9)>
+    * .type*>>`), so that templates that differ only there keep different names; empty for any other declaration.
+    */
+  private def declaredTemplateHead(methodLike: IASTNode): String = {
+    val declaration = methodDeclarator(methodLike).flatMap(declarator =>
+      Option(ASTQueries.findOutermostDeclarator(declarator).getParent)
+    )
+    declaration.map(_.getParent) match {
+      case Some(template: ICPPASTTemplateDeclaration) =>
+        val parts = template.getTemplateParameters.toSeq.map(declaredTemplateParameter)
+        // `template <>` declares an explicit specialization, which has no template head
+        if (parts.nonEmpty && parts.forall(_.isDefined)) s"<template<${parts.flatten.mkString(",")}>>" else ""
+      case _ => ""
+    }
+  }
+
+  private def declaredTemplateParameter(parameter: ICPPASTTemplateParameter): Option[String] = {
+    val pack = if (parameter.isParameterPack) "..." else ""
+    parameter match {
+      case _: ICPPASTSimpleTypeTemplateParameter         => Some(s"typename$pack")
+      case nested: ICPPASTTemplatedTypeTemplateParameter =>
+        val inner = nested.getTemplateParameters.toSeq.map(declaredTemplateParameter)
+        Option.when(inner.forall(_.isDefined))(s"template<${inner.flatten.mkString(",")}>class$pack")
+      case value: ICPPASTParameterDeclaration =>
+        safeCdtCall(ASTStringUtil.getSignatureString(value.getDeclSpecifier, value.getDeclarator))
+          .flatMap(declaredSignatureTypeName)
+      case _ => None
+    }
+  }
+
+  /** The qualified name of a C++ function CDT gives a ProblemBinding (an invalid redefinition, an unknown
+    * specialization), from its declaration: the class or namespace it is declared in, as resolved where it resolves,
+    * its written qualifier, which names an explicit specialization with its arguments
+    * (`Matcher<std::string>::Matcher`), and a conversion function's written target type.
+    */
+  private def problemFunctionQualifiedName(declarator: IASTFunctionDeclarator): String = {
+    val name     = declaredName(declarator)
+    val lastName = name match {
+      case qualified: ICPPASTQualifiedName => qualified.getLastName
+      case other                           => other
+    }
+    val qualifier = name match {
+      case qualified: ICPPASTQualifiedName => qualified.getQualifier.toSeq
+      case _                               => Seq.empty
+    }
+    val enclosing = Iterator.iterate(declarator.getParent)(_.getParent).takeWhile(_ != null).collectFirst {
+      case composite: ICPPASTCompositeTypeSpecifier => composite.getName
+      case namespace: ICPPASTNamespaceDefinition    => namespace.getName
+    }
+    def bindingName(binding: IBinding): Option[String] = binding match {
+      case classType: ICPPClassType =>
+        specializationName(classType).orElse(Some(classType.getQualifiedName.toSeq.filter(_.nonEmpty).mkString(".")))
+      case named: ICPPBinding => Some(named.getQualifiedName.toSeq.filter(_.nonEmpty).mkString("."))
+      case _                  => None
+    }
+    // a member explicitly specialized for one instance (`template <> void A<char>::f()`) is named by that instance
+    val explicitOwner = Option.when(declaresExplicitSpecialization(declarator))(()).flatMap { _ =>
+      qualifier.lastOption.flatMap(last => safeCdtCall(last.resolveBinding())).collect {
+        case classType: ICPPClassType =>
+          classType
+      }
+    }
+    val owner = explicitOwner
+      .flatMap(signatureTypeName)
+      .orElse(qualifier.lastOption.flatMap(last => safeCdtCall(last.resolveBinding()).flatMap(bindingName)))
+      .orElse {
+        // a qualifier that does not resolve, written out, from the enclosing scope
+        val outer = enclosing.flatMap(scopeName => safeCdtCall(scopeName.resolveBinding())).flatMap(bindingName)
+        val text  = qualifier.map(part => stripTemplateTags(replaceQualifiedNameSeparator(part.toString)))
+        Option((outer.toSeq ++ text).filter(_.nonEmpty).mkString(".")).filter(_.nonEmpty)
+      }
+      .getOrElse("")
+      .stripSuffix(".")
+    val own = lastName match {
+      case conversion: ICPPASTConversionName =>
+        declaredSignatureTypeName(conversion.getTypeId.getRawSignature).getOrElse(Defines.Any)
+      // an explicit specialization keeps its arguments as written
+      case id: ICPPASTTemplateId if declaresExplicitSpecialization(declarator) =>
+        stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(ASTStringUtil.getSimpleName(id)))) +
+          writtenArguments(id).getOrElse("")
+      case other => stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(ASTStringUtil.getSimpleName(other))))
+    }
+    if (owner.isEmpty) own else s"$owner.$own"
   }
 
   /** The parameter types a function's signature writes, from the function's type as CDT resolves it in this file (as a
@@ -291,6 +480,7 @@ trait FullNameProvider { this: AstCreator =>
   private def signatureParameterTypes(func: IASTNode, count: Int): Seq[Option[String]] = {
     functionBinding(func)
       .flatMap(function => safeCdtCall(function.getType.getParameterTypes.toSeq))
+      .orElse(redefinitionType(func).flatMap(tpe => safeCdtCall(tpe.getParameterTypes.toSeq)))
       .filter(_.size == count)
       .map(_.map(signatureTypeName))
       .getOrElse(Seq.empty)
@@ -329,7 +519,7 @@ trait FullNameProvider { this: AstCreator =>
     )
     val arguments = function match {
       case instance: ICPPTemplateInstance if explicitSpecialization || instance.isExplicitSpecialization =>
-        signatureTemplateArguments(instance)
+        signatureTemplateArguments(instance).orElse(writtenTemplateId(instance).flatMap(writtenArguments))
       case _ => None
     }
     specializedOwnerName(function, explicitSpecialization) match {
@@ -366,20 +556,52 @@ trait FullNameProvider { this: AstCreator =>
     if (depth > 16) None
     else
       classType match {
-        case instance: ICPPTemplateInstance if instance.isExplicitSpecialization => signatureTypeName(instance)
-        case partial: ICPPClassTemplatePartialSpecialization                     => signatureTypeName(partial)
-        case instance: ICPPTemplateInstance                                      =>
+        case instance: ICPPTemplateInstance if instance.isExplicitSpecialization =>
+          signatureTypeName(instance).orElse(writtenClassName(instance))
+        case partial: ICPPClassTemplatePartialSpecialization => signatureTypeName(partial)
+        case instance: ICPPTemplateInstance                  =>
           safeCdtCall(instance.getSpecializedBinding)
             .collect { case partial: ICPPClassTemplatePartialSpecialization =>
               partial
             }
             .flatMap(signatureTypeName)
-        case nested =>
+        // an explicit specialization CDT does not record as one, as its arguments do not resolve (`M<Unknown>`)
+        case written if writtenTemplateId(written).isDefined => writtenClassName(written)
+        case nested                                          =>
           safeCdtCall(nested.getOwner).collect { case owner: ICPPClassType => owner }.flatMap { owner =>
             specializationName(owner, depth + 1).map(ownerName => s"$ownerName.${nested.getName}")
           }
       }
   }
+
+  /** The template-id an explicit specialization is declared with (`field<std::string>`, `Matcher<std::string>`). */
+  private def writtenTemplateId(binding: IBinding): Option[ICPPASTTemplateId] = binding match {
+    case internal: ICPPInternalBinding =>
+      val nodes = Option(internal.getDefinition).toSeq ++ Option(internal.getDeclarations).toSeq.flatten
+      nodes.iterator
+        .flatMap {
+          case id: ICPPASTTemplateId                                            => Some(id)
+          case name: IASTName if name.getParent.isInstanceOf[ICPPASTTemplateId] =>
+            Some(name.getParent.asInstanceOf[ICPPASTTemplateId])
+          case _ => None
+        }
+        .nextOption()
+    case _ => None
+  }
+
+  /** A template-id's arguments as written, where CDT cannot render them (a type the file cannot resolve), so that the
+    * specializations of one template keep different names.
+    */
+  private def writtenArguments(id: ICPPASTTemplateId): Option[String] = {
+    val parts = id.getTemplateArguments.toSeq.map(argument => declaredSignatureTypeName(argument.getRawSignature))
+    Option.when(parts.forall(_.isDefined))(parts.flatten.mkString("<", ",", ">"))
+  }
+
+  /** An explicitly specialized class's name with its arguments as written. */
+  private def writtenClassName(classType: ICPPClassType): Option[String] =
+    writtenTemplateId(classType).flatMap(writtenArguments).map { arguments =>
+      (classType.getQualifiedName.toSeq.filter(_.nonEmpty).init :+ s"${classType.getName}$arguments").mkString(".")
+    }
 
   /** Whether a function declarator declares an explicit specialization (`template <> ...`). */
   protected def declaresExplicitSpecialization(declarator: IASTDeclarator): Boolean = {
@@ -632,23 +854,39 @@ trait FullNameProvider { this: AstCreator =>
               s"${stripTemplateTags(fullNameNoSig)}:${cleanType(safeCdtCall(safeGetType(x.getType)).getOrElse(Defines.Any))}"
             }
             Option(fn)
-          case Some(_: IProblemBinding) if bindsToConstructor(declarator.getName) =>
-            val fullNameNoSig = replaceQualifiedNameSeparator(
-              replaceOperator(ASTStringUtil.getQualifiedName(declarator.getName))
-            )
-            val sig = signature(Defines.Void, declarator)
-            val fn  = s"${stripTemplateTags(fullNameNoSig)}:$sig"
-            Option(fn)
           case Some(_: IProblemBinding) =>
-            val fullNameNoSig = replaceOperator(ASTStringUtil.getQualifiedName(declarator.getName))
-            val fixedFullName = replaceQualifiedNameSeparator(fullNameNoSig)
-            val returnTpe     = declarator.getParent match {
-              case definition: ICPPASTFunctionDefinition if !bindsToConstructor(definition) => returnType(definition)
-              case _                                                                        => returnType(declarator)
+            val fullNameNoSig = problemFunctionQualifiedName(declarator)
+            // a constructor or destructor is declared without a return type
+            val specifier = declarator.getParent match {
+              case definition: IASTFunctionDefinition => Option(definition.getDeclSpecifier)
+              case simple: IASTSimpleDeclaration      => Option(simple.getDeclSpecifier)
+              case _                                  => None
             }
+            val isStructor = bindsToConstructor(declarator.getName) ||
+              (!declaredName(declarator).getLastName.isInstanceOf[ICPPASTConversionName] && specifier.exists {
+                case simple: IASTSimpleDeclSpecifier => simple.getType == IASTSimpleDeclSpecifier.t_unspecified
+                case _                               => false
+              })
+            // a return type whose name does not resolve is `ANY`, as where the function's binding resolves
+            val unresolvedReturn = specifier.exists {
+              case named: IASTNamedTypeSpecifier =>
+                safeGetBinding(named.getName).forall(_.isInstanceOf[IProblemBinding])
+              case _ => false
+            }
+            val returnTpe =
+              if (isStructor) Defines.Void
+              // a template's return is part of its signature
+              else if (unresolvedReturn && declaredTemplateHead(declarator).isEmpty) Defines.Any
+              else if (unresolvedReturn) declaredReturnType(declarator).getOrElse(Defines.Any)
+              else {
+                declarator.getParent match {
+                  case definition: ICPPASTFunctionDefinition => returnType(definition)
+                  case _                                     => returnType(declarator)
+                }
+              }
             val signature_ = signature(returnTpe, declarator)
-            if (fixedFullName.isEmpty) { Option(s"${X2CpgDefines.UnresolvedNamespace}:$signature_") }
-            else { Option(s"${stripTemplateTags(fixedFullName)}:$signature_") }
+            if (fullNameNoSig.isEmpty) { Option(s"${X2CpgDefines.UnresolvedNamespace}:$signature_") }
+            else { Option(s"$fullNameNoSig:$signature_") }
           case _ => None
         }
       case declarator: CASTFunctionDeclarator =>
