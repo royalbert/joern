@@ -44,6 +44,11 @@ class AstCreator(
   protected val methodAstParentStack: Stack[NewNode] = new Stack()
   protected val typeRefIdStack: Stack[NewTypeRef]    = new Stack()
 
+  /** Whether the declarations of inactive preprocessor branches are part of the AST: without a compilation database and
+    * without defines, the active branches are not known.
+    */
+  protected val includeInactive: Boolean = config.compilationDatabaseFilename.isEmpty && config.defines.isEmpty
+
   def createAst(): DiffGraphBuilder = {
     val fileContent = if (!config.disableFileContent) Option(cdtAst.getRawSignature) else None
     val fileNode    = NewFile().name(fileName(cdtAst)).order(0)
@@ -70,9 +75,8 @@ class AstCreator(
   /** Creates an AST of all declarations found in the translation unit - wrapped in a fake method.
     */
   private def astInFakeMethod(fullName: String, path: String, iASTTranslationUnit: IASTTranslationUnit): Ast = {
-    val includeInactive = config.compilationDatabaseFilename.isEmpty && config.defines.isEmpty
-    val allDecls        = iASTTranslationUnit.getDeclarations(includeInactive).toList.filterNot(isIncludedNode)
-    val name            = NamespaceTraversal.globalNamespaceName
+    val allDecls = iASTTranslationUnit.getDeclarations(includeInactive).toList.filterNot(isIncludedNode)
+    val name     = NamespaceTraversal.globalNamespaceName
 
     val fakeGlobalTypeDecl =
       typeDeclNode(iASTTranslationUnit, name, fullName, filename, name, NodeTypes.NAMESPACE_BLOCK, fullName)
