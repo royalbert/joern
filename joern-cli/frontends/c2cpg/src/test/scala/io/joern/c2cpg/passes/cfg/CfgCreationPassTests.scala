@@ -4,10 +4,13 @@ import io.joern.c2cpg.astcreation.Defines
 import io.joern.c2cpg.parser.FileDefaults
 import io.joern.c2cpg.testfixtures.CCfgTestCpg
 import io.joern.x2cpg.passes.controlflow.cfgcreation.Cfg.*
+import io.joern.x2cpg.passes.controlflow.cfgcreation.CfgCreator
 import io.joern.x2cpg.testfixtures.CfgTestFixture
 import io.shiftleft.codepropertygraph.generated.Cpg
 import io.shiftleft.codepropertygraph.generated.nodes.{CfgNode, Method}
 import io.shiftleft.semanticcpg.language.*
+import org.scalatest.concurrent.TimeLimits.failAfter
+import org.scalatest.time.SpanSugar.*
 
 class CfgCreationPassTests extends CfgTestFixture(() => new CCfgTestCpg) {
   override def code(code: String): CCfgTestCpg = {
@@ -584,6 +587,22 @@ class CfgCreationPassTests extends CfgTestFixture(() => new CCfgTestCpg) {
       implicit val cpg: Cpg = code("if (cond()) {} else {}")
       succOf("func") should contain theSameElementsAs expected(("cond()", AlwaysEdge))
       succOf("cond()") should contain theSameElementsAs expected(("RET", AlwaysEdge))
+    }
+  }
+
+  "Cfg for a call with 200,000 arguments" should {
+    "be built within five seconds and visit the arguments in order" in {
+      implicit val cpg: Cpg = code(s"g(${List.fill(200000)("0").mkString(", ")});")
+      val method            = cpg.method.nameExact("func").head
+      failAfter(5.seconds) { new CfgCreator(method, Cpg.newDiffGraphBuilder).run() }
+
+      val call      = cpg.call.nameExact("g").head
+      val arguments = call.argument.sortBy(_.argumentIndex).l
+      arguments.size shouldBe 200000
+      method._cfgOut.l shouldBe List(arguments.head)
+      arguments.zip(arguments.tail).foreach { case (argument, next) => argument._cfgOut.l shouldBe List(next) }
+      arguments.last._cfgOut.l shouldBe List(call)
+      call._cfgOut.l shouldBe List(method.methodReturn)
     }
   }
 }
