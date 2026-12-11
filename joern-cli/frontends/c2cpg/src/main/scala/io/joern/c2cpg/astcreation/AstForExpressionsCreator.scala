@@ -1,7 +1,8 @@
 package io.joern.c2cpg.astcreation
 
 import io.joern.x2cpg.{Ast, Defines as X2CpgDefines}
-import io.shiftleft.codepropertygraph.generated.nodes.ExpressionNew
+import io.joern.x2cpg.frontendspecific.c2cpg.Defines.CalledDeclarationTag
+import io.shiftleft.codepropertygraph.generated.nodes.{ExpressionNew, NewCall}
 import io.shiftleft.codepropertygraph.generated.{ControlStructureTypes, DispatchTypes, EvaluationStrategies, Operators}
 import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.*
@@ -281,15 +282,24 @@ trait AstForExpressionsCreator { this: AstCreator =>
 
             val method    = fieldRefExpr.getFieldName.getBinding.asInstanceOf[ICPPMethod]
             val constFlag = safeCdtCall(method.getType).map(constSuffix).getOrElse("")
+            // [class.virtual]: a call that names the member function with a qualified name (`p->A::f()`) calls that
+            // function, not its final overrider
+            val qualified = fieldRefExpr.getFieldName.isInstanceOf[ICPPASTQualifiedName]
             // TODO This wont do if the name is a reference.
             val name =
-              stripTemplateTags(replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.toString)))
-            val signature     = s"${functionTypeToSignature(functionType)}$constFlag"
-            val classFullName = safeGetType(fieldRefExpr.getFieldOwnerType)
-            val fullName      = s"$classFullName.$name:$signature"
+              stripTemplateTags(
+                replaceOperator(StringUtils.normalizeSpace(fieldRefExpr.getFieldName.getLastName.toString))
+              )
+            val signature = s"${functionTypeToSignature(functionType)}$constFlag"
+            // the class of the member function that name lookup finds, which can be a base of the receiver's class
+            val declaringClassFullName = safeCdtCall(method.getClassOwner).map(safeGetType).filter(_ != Defines.Any)
+            val classFullName          =
+              if (qualified) declaringClassFullName.getOrElse(Defines.Any)
+              else safeGetType(fieldRefExpr.getFieldOwnerType)
+            val fullName = s"$classFullName.$name:$signature"
 
             val (dispatchType, receiver) =
-              if (isVirtual(method)) {
+              if (isVirtual(method) && !qualified) {
                 (DispatchTypes.DYNAMIC_DISPATCH, Some(instanceAst))
               } else {
                 (DispatchTypes.STATIC_DISPATCH, None)
@@ -303,6 +313,9 @@ trait AstForExpressionsCreator { this: AstCreator =>
               Some(signature),
               Some(registerType(safeGetExpressionType(call)))
             )
+            if (dispatchType == DispatchTypes.DYNAMIC_DISPATCH) {
+              tagCalledDeclaration(callCpgNode, declaringClassFullName.map(owner => s"$owner.$name:$signature"))
+            }
             createCallAst(callCpgNode, args, base = Some(instanceAst), receiver)
           case _ =>
             astForCppCallExpressionUntyped(call)
@@ -358,11 +371,29 @@ trait AstForExpressionsCreator { this: AstCreator =>
               Some(functionSignature),
               Some(registerType(safeGetExpressionType(call)))
             )
+            if (dispatchType == DispatchTypes.DYNAMIC_DISPATCH) {
+              val declaringClassFullName = safeCdtCall(evaluation.getOverload).collect { case method: ICPPMethod =>
+                safeCdtCall(method.getClassOwner).map(safeGetType).filter(_ != Defines.Any)
+              }.flatten
+              tagCalledDeclaration(
+                callCpgNode,
+                declaringClassFullName.map(owner => s"$owner.$operatorName:$functionSignature")
+              )
+            }
             val instanceAst = astForExpression(functionNameExpr)
             val args        = call.getArguments.toList.map(a => astForNode(a))
             createCallAst(callCpgNode, args, base = Some(instanceAst), receiver = Some(instanceAst))
         }
       case _ => astForCppCallExpressionUntyped(call)
+    }
+  }
+
+  /** Tags the virtual call with the member function that CDT's name lookup finds for it, where that is a member of
+    * another class than the call's full name names. The call keeps its full name, after the receiver's class.
+    */
+  private def tagCalledDeclaration(call: NewCall, declarationFullName: Option[String]): Unit = {
+    declarationFullName.filter(_ != call.methodFullName).foreach { declaration =>
+      nodeTags.addOne((call, CalledDeclarationTag, declaration))
     }
   }
 
