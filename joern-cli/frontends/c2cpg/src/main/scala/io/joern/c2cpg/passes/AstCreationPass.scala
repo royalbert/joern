@@ -124,6 +124,58 @@ class AstCreationPass(
     _finalAccumulator = accumulator
   }
 
+  protected def partsPerBatch: Int = 1000
+
+  /** Apply each batch in file order so only one batch of AST nodes is pending at a time. Keep the last diff for changes
+    * made by onAccumulatorComplete and apply it after finish.
+    */
+  override def createAndApply(): Unit = {
+    logger.info(s"Start of pass: $name")
+    val nanosStart = System.nanoTime()
+    val lastDiff   = Cpg.newDiffGraphBuilder
+    var changes    = 0L
+    try {
+      try {
+        init()
+        val batches  = generateParts().grouped(partsPerBatch)
+        val combined = createAccumulator()
+        while (batches.hasNext) {
+          val (diff, accumulator) = collectBatch(batches.next())
+          mergeAccumulator(combined, accumulator)
+          if (batches.hasNext) {
+            changes += flatgraph.DiffGraphApplier.applyDiff(cpg.graph, diff)
+          } else {
+            lastDiff.absorb(diff)
+          }
+        }
+        onAccumulatorComplete(lastDiff, combined)
+      } finally {
+        finish()
+      }
+      changes += flatgraph.DiffGraphApplier.applyDiff(cpg.graph, lastDiff)
+      logger.info(
+        f"Pass $name completed in ${(System.nanoTime() - nanosStart) * 1e-6}%.0f ms. $changes%d changes committed."
+      )
+    } catch {
+      case exc: Exception =>
+        logger.error(s"Pass $name failed", exc)
+        throw exc
+    }
+  }
+
+  private def collectBatch(batch: Array[(Path, ILanguage)]): (DiffGraphBuilder, Accumulator) = {
+    val stream = java.util.Arrays.stream(batch)
+    val parts  = if (isParallel) stream.parallel() else stream.sequential()
+    parts.collect(
+      () => (Cpg.newDiffGraphBuilder, createAccumulator()),
+      (left: (DiffGraphBuilder, Accumulator), part: (Path, ILanguage)) => runOnPart(left._1, part, left._2),
+      (left: (DiffGraphBuilder, Accumulator), right: (DiffGraphBuilder, Accumulator)) => {
+        left._1.absorb(right._1)
+        mergeAccumulator(left._2, right._2)
+      }
+    )
+  }
+
   override def generateParts(): Array[(Path, ILanguage)] = {
     val headerLanguages = includedHeaderLanguages()
     val sourceFiles     = if (config.compilationDatabaseFilename.isEmpty) {
