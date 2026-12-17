@@ -17,6 +17,7 @@ import io.shiftleft.passes.ForkJoinParallelCpgPassWithAccumulator
 import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.gnu.cpp.GPPLanguage
 import org.eclipse.cdt.core.model.ILanguage
+import org.eclipse.cdt.internal.core.dom.parser.cpp.semantics.CPPSemantics
 import org.slf4j.{Logger, LoggerFactory}
 
 import java.nio.file.{Path, Paths}
@@ -234,7 +235,28 @@ class AstCreationPass(
     else ""
   }
 
+  /** Empties CDT's per-thread stack of C++ lookup points. CDT pushes an entry while it resolves a C++ name and pops it
+    * afterwards; an error thrown inside that bookkeeping (e.g., a `StackOverflowError`) leaves the entry on the stack
+    * of the parse thread. A leftover entry keeps its file's AST reachable, and CDT then caches the template
+    * instantiations of every later file on that thread in that AST.
+    */
+  private def clearLookupPoints(): Unit = {
+    while (CPPSemantics.getCurrentLookupPoint != null) CPPSemantics.popLookupPoint()
+  }
+
   override def runOnPart(
+    diffGraph: DiffGraphBuilder,
+    fileAndLanguage: (Path, ILanguage),
+    accumulator: Accumulator
+  ): Unit = {
+    try {
+      processFile(diffGraph, fileAndLanguage, accumulator)
+    } finally {
+      clearLookupPoints()
+    }
+  }
+
+  private def processFile(
     diffGraph: DiffGraphBuilder,
     fileAndLanguage: (Path, ILanguage),
     accumulator: Accumulator
